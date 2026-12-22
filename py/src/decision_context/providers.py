@@ -189,6 +189,8 @@ def github_provider(
     kind: str = "repo",
     number: int | None = None,
     token: str | None = None,
+    include_comments: bool = False,
+    include_files: bool = False,
     api_base_url: str = "https://api.github.com",
     timeout_ms: int = 8000,
     client: httpx.AsyncClient | None = None,
@@ -242,10 +244,47 @@ def github_provider(
     async def fetch(_: Any) -> list[ContextChunk]:
         async with session(client, transport) as http:
             data = (await http.get(url, headers=headers)).raise_for_status().json()
-        if kind == "readme":
-            text = base64.b64decode(data["content"]).decode("utf-8", "replace")
-        else:
-            text = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False)
+            if kind == "readme":
+                text = base64.b64decode(data["content"]).decode("utf-8", "replace")
+            elif kind == "repo":
+                name = data.get("full_name") or f"{owner}/{repo}"
+                text = f"# {name}\n\n{data.get('description') or ''}".rstrip()
+                fields = [
+                    ("Language", "language"),
+                    ("Stars", "stargazers_count"),
+                    ("Default branch", "default_branch"),
+                ]
+                details = [
+                    f"- {label}: {data[key]}"
+                    for label, key in fields
+                    if data.get(key) is not None
+                ]
+                if details:
+                    text += "\n\n" + "\n".join(details)
+            else:
+                text = f"# {data['title']}\n\n{data.get('body') or ''}".rstrip()
+                if kind == "issue" and include_comments:
+                    comments = (
+                        (await http.get(url + "/comments", headers=headers))
+                        .raise_for_status()
+                        .json()
+                    )
+                    if comments:
+                        text += "\n\n## Comments\n\n" + "\n".join(
+                            f"- {(c.get('user') or {}).get('login', 'unknown')}: {c.get('body') or ''}"
+                            for c in comments
+                        )
+                if kind == "pull" and include_files:
+                    files = (
+                        (await http.get(url + "/files", headers=headers))
+                        .raise_for_status()
+                        .json()
+                    )
+                    if files:
+                        text += "\n\n## Files\n\n" + "\n".join(
+                            f"- {f['filename']} ({f['status']}, +{f['additions']}/-{f['deletions']})"
+                            for f in files
+                        )
         return [
             {
                 "id": f"github:{owner}/{repo}#{label}",

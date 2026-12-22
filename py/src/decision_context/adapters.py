@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -22,13 +22,23 @@ def sanitize(s: str) -> str:
     )
 
 
-def probability(value: Any) -> float:
+class AdapterProtocolError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("adapter_protocol_error")
+
+
+def probability(value: Any, *, clamp: bool = False) -> float:
     if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError("invalid_probability")
-    return max(0.0, min(1.0, value))
+    if not clamp and not 0 <= value <= 1:
+        raise ValueError("invalid_probability")
+    return max(0.0, min(1.0, float(value)))
 
 
-def normalize(a: Obj, q: Obj) -> RawAnswer:
+_Source = Literal["custom", "system_one", "openai_compat"]
+
+
+def normalize(a: Obj, q: Obj, source: _Source) -> RawAnswer:
     refusal = a.get("refusal")
     if a.get("type") == "refusal" or refusal:
         reason = a.get("reason") or (refusal if isinstance(refusal, str) else None)
@@ -39,25 +49,31 @@ def normalize(a: Obj, q: Obj) -> RawAnswer:
     if a.get("type", kind) != kind:
         raise ValueError("unexpected_answer_type")
     if kind == "noul":
-        return {"type": "noul", "noul": probability(a["noul"])}
-    scores = a.get("probabilities", a.get("scores"))
+        return {
+            "type": "noul",
+            "noul": probability(a["noul"], clamp=source == "system_one"),
+        }
+    custom = source == "custom"
+    scores = a.get("probabilities", None if custom else a.get("scores"))
     if not isinstance(scores, dict) or not scores:
         raise ValueError("invalid_probabilities")
     criteria = q["criteria"]
     if kind == "choice":
-        if scores.keys() != criteria.keys():
+        if not scores.keys() <= criteria.keys():
             raise ValueError("invalid_choice_probabilities")
     elif not scores.keys() <= {str(i) for i in range(len(criteria))}:
+        if custom:
+            raise ValueError("invalid_score_probabilities")
         labels = {label: str(i) for i, label in enumerate(criteria)}
         scores = {labels[key]: value for key, value in scores.items()}
     probs = {k: probability(v) for k, v in scores.items()}
     confidence = (
         probability(a["confidence"])
-        if a.get("confidence") is not None
+        if custom or a.get("confidence") is not None
         else max(probs.values())
     )
     if kind == "choice":
-        if a["choice"] not in probs:
+        if a["choice"] not in criteria:
             raise ValueError("invalid_choice")
         return {
             "type": "choice",
@@ -66,7 +82,7 @@ def normalize(a: Obj, q: Obj) -> RawAnswer:
             "probabilities": probs,
         }
     value = a["score"]
-    if type(value) not in (float, int) or not math.isfinite(value):
+    if type(value) not in (float, int) or not 0 <= value <= len(criteria) - 1:
         raise ValueError("invalid_score")
     return {
         "type": "score",
@@ -90,6 +106,8 @@ class AdapterError(RuntimeError):
 
 
 class Adapter:
+    _source: _Source = "custom"
+
     def __init__(self, fn: Callable[[Obj], Awaitable[Obj]]) -> None:
         self.fn = fn
 
@@ -118,11 +136,16 @@ class Adapter:
             return {
                 **result,
                 "answers": {
-                    k: normalize(result["answers"][k], q) for k, q in wire.items()
+                    k: normalize(
+                        result["answers"][k],
+                        q,
+                        self._source,
+                    )
+                    for k, q in wire.items()
                 },
             }
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
-            raise RuntimeError("adapter_protocol_error") from e
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as e:
+            raise AdapterProtocolError() from e
 
 
 def define_adapter(
@@ -362,7 +385,7 @@ def _adapter(
             }
         return result
 
-    return define_adapter(
+    adapter = define_adapter(
         decide,
         max_retries=max_retries,
         backoff_initial_ms=backoff_initial_ms,
@@ -370,6 +393,8 @@ def _adapter(
         backoff_jitter=backoff_jitter,
         max_retry_after_ms=max_retry_after_ms,
     )
+    adapter._source = "openai_compat" if compat else "system_one"
+    return adapter
 
 
 def typesafe_adapter(**kw: Any) -> Adapter:

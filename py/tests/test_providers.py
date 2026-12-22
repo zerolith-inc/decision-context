@@ -30,7 +30,7 @@ async def test_http() -> None:
         return httpx.Response(
             200,
             headers={"content-type": "text/html"},
-            text="<p>hi &amp; &#65;</p><!--foo--><script>test</script><noscript>skip</noscript><style>x</style><div>end</div>",
+            text='<p>hi &amp; &#65;</p><!--foo--><script>test</script><noscript>skip</noscript><style>x</style><script src="/app.js" /><div>end</div>',
         )
 
     p = dc.http_provider(
@@ -58,6 +58,7 @@ async def test_github(path: str, api: str, id: str) -> None:
     def reply(r: httpx.Request) -> httpx.Response:
         assert r.url.path == ("/repos/o/r/" + api).rstrip("/")
         assert r.headers["Authorization"] == "Bearer test"
+        assert r.headers["Accept"] == "application/vnd.github+json"
         return httpx.Response(
             200, json={"content": "aGk=", "encoding": "base64", "title": "test"}
         )
@@ -119,3 +120,59 @@ async def test_html_comparisons() -> None:
     assert (await provider.fetch(None))[0][
         "content"
     ] == "5 < 10 and 20 > 15 hello & © A"
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        (
+            "repo",
+            "# o/r\n\nAbout\n\n- Language: Python\n- Stars: 0\n- Default branch: main",
+        ),
+        ("issue", "# Title\n\nBody\n\n## Comments\n\n- alice: Hello"),
+        ("pull", "# Title\n\nBody\n\n## Files\n\n- a.py (modified, +2/-1)"),
+    ],
+)
+async def test_github_markdown(kind: str, expected: str) -> None:
+    def reply(r: httpx.Request) -> httpx.Response:
+        assert r.headers["Accept"] == "application/vnd.github+json"
+        if r.url.path == "/repos/o/r/issues/1/comments":
+            return httpx.Response(
+                200, json=[{"user": {"login": "alice"}, "body": "Hello"}]
+            )
+        if r.url.path == "/repos/o/r/pulls/1/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "a.py",
+                        "status": "modified",
+                        "additions": 2,
+                        "deletions": 1,
+                    }
+                ],
+            )
+        return httpx.Response(
+            200,
+            json={
+                "title": "Title",
+                "body": "Body",
+                "full_name": "o/r",
+                "description": "About",
+                "language": "Python",
+                "stargazers_count": 0,
+                "default_branch": "main",
+                "events_url": "omit",
+            },
+        )
+
+    provider = dc.github_provider(
+        owner="o",
+        repo="r",
+        kind=kind,
+        number=1,
+        include_comments=True,
+        include_files=True,
+        transport=httpx.MockTransport(reply),
+    )
+    assert (await provider.fetch(None))[0]["content"] == expected

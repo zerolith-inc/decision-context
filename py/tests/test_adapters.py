@@ -29,7 +29,7 @@ async def test_models(kind: str) -> None:
         data = json.loads(r.content)
         assert "thresholds" not in str(data)
         answers = {
-            "q": {"noul": 1.5},
+            "q": {"noul": 1 if kind == "openai_compat" else 1.5},
             "c": {"choice": "a", "scores": {"a": 0.9, "b": 0.1}},
             "s": {"score": 0.7, "probabilities": {"low": 0.3, "high": 0.7}},
         }
@@ -200,19 +200,13 @@ async def test_custom_wire_and_missing_answer() -> None:
 
 @pytest.mark.parametrize("keys", [("0", "1"), ("1", "2"), ("1", "2", "bad"), ("1",)])
 async def test_numeric_score(keys: tuple[str, ...]) -> None:
-    @dc.define_adapter
-    async def model(_: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "model": "m",
-            "calibrated": True,
-            "answers": {
-                "q": {
-                    "score": 1,
-                    "probabilities": dict(zip(keys, [0.9, 0.1, 0.3], strict=False)),
-                }
-            },
-        }
+    def reply(_: httpx.Request) -> httpx.Response:
+        probabilities = dict(zip(keys, [0.9, 0.1, 0.3], strict=False))
+        return httpx.Response(
+            200, json={"answers": {"q": {"score": 1, "probabilities": probabilities}}}
+        )
 
+    model = dc.typesafe_adapter(api_key="k", transport=httpx.MockTransport(reply))
     result = model.decide("", {"q": dc.score(["1", "2"])})
     if "bad" in keys:
         with pytest.raises(RuntimeError, match="adapter_protocol_error"):
@@ -235,6 +229,7 @@ async def test_undeclared_choice(selected: str, extra: dict[str, float]) -> None
             "answers": {
                 "q": {
                     "choice": selected,
+                    "confidence": 0.2,
                     "probabilities": {"a": 0.1, "b": 0.2, **extra},
                 }
             },
@@ -292,3 +287,93 @@ async def test_custom_retry_limit(monkeypatch: pytest.MonkeyPatch) -> None:
         await adapter.decide("", {"q": questions["q"]})
     assert calls == 3
     assert waits == [0.5, 0.75]
+
+
+@pytest.mark.parametrize("source", ["custom", "typesafe", "openai_compat"])
+@pytest.mark.parametrize(
+    "key,answer",
+    [
+        ("q", {"noul": -0.1}),
+        ("q", {"noul": float("nan")}),
+        ("c", {"choice": "a", "probabilities": {"a": 1.1, "b": 0}}),
+        ("c", {"choice": "a", "probabilities": {"a": 1, "b": 0}, "confidence": -0.1}),
+        ("c", {"choice": "a", "probabilities": {}}),
+        ("c", {"choice": "x", "probabilities": {"a": 1}}),
+        ("c", {"choice": "a", "probabilities": {"x": 1}}),
+        ("s", {"score": -0.1, "probabilities": {"0": 1}}),
+        ("s", {"score": 1.1, "probabilities": {"1": 1}}),
+        ("s", {"score": 1, "probabilities": {"1": -0.1}}),
+        ("s", {"score": 1, "probabilities": {"1": 1}, "confidence": 1.1}),
+        ("s", {"score": 1, "probabilities": {"1": float("inf")}}),
+        ("s", {"score": 1, "probabilities": {"2": 1}}),
+        ("s", {"score": 1, "probabilities": {}}),
+    ],
+)
+async def test_answer_bounds(source: str, key: str, answer: dict[str, Any]) -> None:
+    payload = {
+        "model": "m",
+        "calibrated": True,
+        "answers": {key: {"type": questions[key]["type"], "confidence": 1, **answer}},
+    }
+
+    async def custom(_: dict[str, Any]) -> dict[str, Any]:
+        return payload
+
+    def reply(_: httpx.Request) -> httpx.Response:
+        content = json.dumps(payload)
+        if source == "openai_compat":
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": content}}]}
+            )
+        return httpx.Response(200, content=content)
+
+    adapter = (
+        dc.define_adapter(custom)
+        if source == "custom"
+        else getattr(dc, source + "_adapter")(
+            api_key="k", transport=httpx.MockTransport(reply)
+        )
+    )
+    result = adapter.decide("", {key: questions[key]})
+    if source == "typesafe" and answer.get("noul") == -0.1:
+        assert (await result)["answers"][key]["noul"] == 0
+    else:
+        with pytest.raises(dc.AdapterProtocolError, match="adapter_protocol_error"):
+            await result
+
+
+async def test_sparse_choice() -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "model": "m",
+            "calibrated": True,
+            "answers": {
+                "c": {"choice": "a", "probabilities": {"b": 0.2}, "confidence": 0.8}
+            },
+        }
+
+    assert (await model.decide("", {"c": questions["c"]}))["answers"]["c"][
+        "choice"
+    ] == "a"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"probabilities": {"low": 1}, "confidence": 1},
+        {"probabilities": {"0": 1}},
+        {"scores": {"0": 1}, "confidence": 1},
+    ],
+)
+async def test_custom_score_requires_normalized_fields(fields: dict[str, Any]) -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "model": "m",
+            "calibrated": True,
+            "answers": {"s": {"type": "score", "score": 0, **fields}},
+        }
+
+    with pytest.raises(dc.AdapterProtocolError):
+        await model.decide("", {"s": questions["s"]})
