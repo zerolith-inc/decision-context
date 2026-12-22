@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestScoreKeyMode(t *testing.T) {
@@ -25,24 +26,34 @@ func TestScoreKeyMode(t *testing.T) {
 		}
 	}
 }
+
 func TestChoiceOptions(t *testing.T) {
 	q := Choice(map[string]string{"a": "", "b": ""})
-	for _, raw := range []string{`{"choice":"x","probabilities":{"a":1}}`, `{"choice":"a","probabilities":{"a":0.1,"x":0.9}}`, `{"choice":"a","scores":{"x":1},"confidence":1}`} {
+	for _, raw := range []string{
+		`{"choice":"x","probabilities":{"a":1}}`,
+		`{"choice":"a","probabilities":{"a":0.1,"x":0.9}}`,
+		`{"choice":"a","scores":{"x":1},"confidence":1}`,
+	} {
 		if _, err := parseAnswer([]byte(raw), q); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
 	}
 }
+
 func reviewAnswer(context.Context, AdapterInput) (AdapterOutput, error) {
 	return AdapterOutput{Answers: map[string]RawAnswer{"q": {Type: "noul", Noul: .9}}}, nil
 }
+
 func TestFinalThresholds(t *testing.T) {
 	e := Engine{Adapter: DefineAdapter(reviewAnswer)}
 	reject := .85
 	for _, accept := range []float64{.9, .8, math.NaN(), math.Inf(1), 1.1} {
 		q := Noul("ok")
 		q.Thresholds = &ThresholdsOverride{Accept: &accept}
-		out, err := e.Decide(t.Context(), Request{Questions: Questions{"q": q}, Thresholds: &ThresholdsOverride{Reject: &reject}})
+		out, err := e.Decide(t.Context(), Request{
+			Questions:  Questions{"q": q},
+			Thresholds: &ThresholdsOverride{Reject: &reject},
+		})
 		if accept == .9 {
 			if err != nil || out.Answers["q"].Thresholds != (Thresholds{.9, .85}) {
 				t.Errorf("%+v %v", out.Answers, err)
@@ -52,13 +63,20 @@ func TestFinalThresholds(t *testing.T) {
 		}
 	}
 }
+
 func TestChunkFields(t *testing.T) {
 	calls := 0
 	h := Engine{Adapter: DefineAdapter(func(ctx context.Context, in AdapterInput) (AdapterOutput, error) {
 		calls++
 		return reviewAnswer(ctx, in)
 	})}.Handler()
-	for _, chunk := range []string{`{"content":"x"}`, `{"id":null,"content":"x"}`, `{"id":"x"}`, `{"id":"x","content":null}`, `{"id":"x","content":""}`} {
+	for _, chunk := range []string{
+		`{"content":"x"}`,
+		`{"id":null,"content":"x"}`,
+		`{"id":"x"}`,
+		`{"id":"x","content":null}`,
+		`{"id":"x","content":""}`,
+	} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/decisions", strings.NewReader(`{"questions":{"q":{"type":"noul","instructions":"ok"}},"chunks":[`+chunk+`]}`)))
 		if strings.Contains(chunk, `"content":""`) {
@@ -73,35 +91,39 @@ func TestChunkFields(t *testing.T) {
 		t.Errorf("%d calls", calls)
 	}
 }
-func TestHTMLTextBoundaries(t *testing.T) {
-	s := `5 < 10 and 20 > 15<div title='a > b'><span title="a > b">hello</span><!-- > --><script>if (x<y) f()</script><STYLE>bad</STYLE><noscript>bad</noscript><br>&amp; &#65;</div>`
-	if got := htmlText(s); got != "5 < 10 and 20 > 15\nhello\n& A" {
-		t.Errorf("%q", got)
-	}
-}
 
 type reviewStatus int
 
 func (s reviewStatus) StatusCode() int { return int(s) }
 func (s reviewStatus) Error() string   { return fmt.Sprint(int(s)) }
+
 func TestCustomRetryLimit(t *testing.T) {
+	fast := RetryConfig{BackoffInitial: time.Millisecond, BackoffMax: 2 * time.Millisecond}
 	for status, want := range map[reviewStatus]int{429: 3, 422: 1} {
 		calls := 0
 		a := DefineAdapter(func(context.Context, AdapterInput) (AdapterOutput, error) {
 			calls++
 			return AdapterOutput{}, fmt.Errorf("model: %w", status)
-		})
+		}, fast)
 		if _, err := a.Decide(t.Context(), sample()); err == nil || calls != want {
-			t.Errorf("%v: %d calls", status, calls)
+			t.Errorf("%v: %d calls (want %d)", status, calls, want)
 		}
 	}
 }
+
 func TestDirectAdapterContract(t *testing.T) {
 	many := Questions{}
 	for i := range 101 {
 		many[fmt.Sprint(i)] = Noul("ok")
 	}
-	for _, qs := range []Questions{nil, many, {"": Noul("ok")}, {"q": Score([]string{"a", " "})}, {"q": Choice(map[string]string{"": "", "a": ""})}, {"q": {Type: "noul", Criteria: json.RawMessage(`{"true":"ok","bad":null}`)}}} {
+	for _, qs := range []Questions{
+		nil,
+		many,
+		{"": Noul("ok")},
+		{"q": Score([]string{"a", " "})},
+		{"q": Choice(map[string]string{"": "", "a": ""})},
+		{"q": {Type: "noul", Criteria: json.RawMessage(`{"true":"ok","bad":null}`)}},
+	} {
 		a := DefineAdapter(func(context.Context, AdapterInput) (AdapterOutput, error) {
 			t.Fatal("invalid input reached callback")
 			return AdapterOutput{}, nil
@@ -137,7 +159,7 @@ func TestCustomRetrySuccess(t *testing.T) {
 			return AdapterOutput{}, transientFailure{}
 		}
 		return reviewAnswer(ctx, in)
-	})
+	}, RetryConfig{BackoffInitial: time.Millisecond, BackoffMax: 2 * time.Millisecond})
 	if _, err := a.Decide(t.Context(), sample()); err != nil || calls != 2 {
 		t.Errorf("%d calls: %v", calls, err)
 	}

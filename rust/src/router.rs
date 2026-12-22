@@ -1,12 +1,49 @@
-use crate::*;
+use crate::{Error, Map, Questions, RawAnswer, RoutedAnswer};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Thresholds {
+    pub accept: f64,
+    pub reject: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            accept: 0.8,
+            reject: 0.2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Override {
+    pub accept: Option<f64>,
+    pub reject: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Ord, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub enum DecisionStatus {
+    Accepted,
+    Rejected,
+    Uncertain,
+    Refusal,
+}
+
 impl Thresholds {
     pub fn validate(self) -> Result<Self, Error> {
-        if (0.0..=1.0).contains(&self.accept) && (0.0..=self.accept).contains(&self.reject) {
+        if self.accept.is_finite()
+            && self.reject.is_finite()
+            && (0.0..=1.0).contains(&self.accept)
+            && (0.0..=self.accept).contains(&self.reject)
+        {
             Ok(self)
         } else {
             Err(Error::Invalid("invalid_thresholds"))
         }
     }
+
     pub fn resolve(self, o: Option<Override>) -> Self {
         let o = o.unwrap_or_default();
         Self {
@@ -14,36 +51,41 @@ impl Thresholds {
             reject: o.reject.unwrap_or(self.reject),
         }
     }
-    pub(crate) fn status(self, a: &RawAnswer) -> DecisionStatus {
-        use DecisionStatus::*;
-        let v = match a {
-            RawAnswer::Refusal { .. } => return Refusal,
-            RawAnswer::Noul { noul } => noul,
+
+    pub(crate) fn status(self, answer: &RawAnswer) -> DecisionStatus {
+        let value = match answer {
+            RawAnswer::Refusal { .. } => return DecisionStatus::Refusal,
+            RawAnswer::Noul { noul } => *noul,
             RawAnswer::Choice { confidence, .. } | RawAnswer::Score { confidence, .. } => {
-                confidence
+                *confidence
             }
         };
-        if *v >= self.accept {
-            Accepted
-        } else if *v <= self.reject {
-            Rejected
+        if value >= self.accept {
+            DecisionStatus::Accepted
+        } else if value <= self.reject {
+            DecisionStatus::Rejected
         } else {
-            Uncertain
+            DecisionStatus::Uncertain
         }
     }
 }
+
 pub fn route(
-    q: &Questions,
+    questions: &Questions,
     mut answers: Map<RawAnswer>,
     defaults: Thresholds,
     request: Option<Override>,
 ) -> Result<Map<RoutedAnswer>, Error> {
-    q.iter()
-        .map(|(k, v)| {
-            let thresholds = defaults.resolve(request).resolve(v.thresholds).validate()?;
-            let answer = answers.remove(k).ok_or(Error::Protocol)?;
+    questions
+        .iter()
+        .map(|(name, question)| {
+            let thresholds = defaults
+                .resolve(request)
+                .resolve(question.thresholds)
+                .validate()?;
+            let answer = answers.remove(name).ok_or(Error::Protocol)?;
             Ok((
-                k.clone(),
+                name.clone(),
                 RoutedAnswer {
                     status: thresholds.status(&answer),
                     thresholds,

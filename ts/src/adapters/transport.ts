@@ -1,133 +1,150 @@
-import { cancellable, record } from "../util.js";
-export interface RetryOptions {
-  timeoutMs?: number;
-  maxRetries?: number;
-  backoffInitialMs?: number;
-  backoffMaxMs?: number;
-  backoffJitter?: number;
-  maxRetryAfterMs?: number;
+import ky from "ky";
+import { AdapterError } from "../errors.js";
+import { isRetryableStatus, parseRetryAfterMs, runWithRetry, type RetryOptions } from "./retry.js";
+
+const DEFAULT_TIMEOUT_MS = 10000;
+const ERROR_BODY_MAX_BYTES = 4096;
+
+export interface TransportOptions extends RetryOptions {
+  fetch?: typeof globalThis.fetch;
 }
-function delay(
-  headers: Headers | undefined,
-  attempt: number,
-  options: RetryOptions,
-  retryAfterMs?: number,
-) {
-  const {
-    backoffInitialMs = 500,
-    backoffMaxMs = 5000,
-    backoffJitter = 0.25,
-    maxRetryAfterMs = 60000,
-  } = options;
-  const valid = (n: number) => Number.isFinite(n) && n >= 0 && n <= maxRetryAfterMs;
-  if (retryAfterMs !== undefined && valid(retryAfterMs)) return retryAfterMs;
-  const ms = headers?.get("retry-after-ms")?.trim();
-  if (ms && valid(Number(ms))) return Number(ms);
-  const retry = headers?.get("retry-after")?.trim();
-  if (retry) {
-    const n = Number.isNaN(Number(retry)) ? Date.parse(retry) - Date.now() : Number(retry) * 1000;
-    if (valid(n)) return n;
+
+export interface JsonResponse {
+  status: number;
+  data: unknown;
+  rawText: string;
+}
+
+export async function readBodyPrefix(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes = ERROR_BODY_MAX_BYTES,
+): Promise<string> {
+  const reader = body?.getReader();
+  if (!reader) return "";
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (total < maxBytes) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const slice = value.subarray(0, maxBytes - total);
+    chunks.push(slice);
+    total += slice.length;
   }
-  return Math.round(
-    Math.min(backoffInitialMs * 2 ** attempt, backoffMaxMs) * (1 - Math.random() * backoffJitter),
-  );
+
+  if (total === maxBytes) {
+    void reader.cancel().catch(() => {});
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+
+  // stream: true drops any incomplete trailing UTF-8 byte sequence safely.
+  return new TextDecoder("utf-8", { fatal: false }).decode(merged, { stream: true });
 }
-async function sleep(signal: AbortSignal, wait: number) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function extractErrorDetail(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) return "";
+
   try {
-    await cancellable(
-      signal,
-      () =>
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, wait);
-        }),
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-}
-function retryable(status: number) {
-  return status === 408 || status === 429 || (status >= 500 && status < 600);
-}
-function headerGetter(value: unknown): Headers | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  if (typeof (value as Headers).get === "function") return value as Headers;
-  if (record(value)) {
-    const entries = Object.entries(value).filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string",
-    );
-    if (entries.length) return new Headers(entries);
-  }
-  return undefined;
-}
-export async function retryAdapter<T>(
-  run: () => Promise<T>,
-  options: RetryOptions,
-  signal: AbortSignal = new AbortController().signal,
-) {
-  for (let i = 0; ; i++) {
-    try {
-      return await cancellable(signal, run);
-    } catch (error) {
-      signal.throwIfAborted();
-      if (
-        i >= (options.maxRetries ?? 2) ||
-        !record(error) ||
-        !(typeof error.status === "number" ? retryable(error.status) : error.retryable === true)
-      )
-        throw error;
-      await sleep(
-        signal,
-        delay(
-          headerGetter(error.headers),
-          i,
-          options,
-          typeof error.retryAfterMs === "number" ? error.retryAfterMs : undefined,
-        ),
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const nestedError = obj.error as Record<string, unknown> | undefined;
+      const errors = Array.isArray(obj.errors) ? obj.errors : undefined;
+      const firstError = errors?.[0] as Record<string, unknown> | undefined;
+      return (
+        nonEmptyString(nestedError?.message) ??
+        nonEmptyString(firstError?.message) ??
+        nonEmptyString(obj.message) ??
+        nonEmptyString(obj.detail) ??
+        trimmed
       );
     }
+  } catch {
+    // Plain text upstream error body.
   }
+
+  return trimmed;
 }
-export async function post(
-  url: string,
-  key: string | undefined,
-  payload: unknown,
-  options: RetryOptions,
-  signal: AbortSignal = new AbortController().signal,
-) {
-  const init = {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(key ? { Authorization: "Bearer " + key } : {}),
-    },
-    body: JSON.stringify(payload),
-  };
-  for (let i = 0; ; i++) {
-    signal.throwIfAborted();
-    const attempt = AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 10000)]);
-    let response: Response | undefined;
-    try {
-      const text = await cancellable(attempt, async () => {
-        response = await fetch(url, { ...init, signal: attempt });
-        if (!response.ok) {
-          void response.body?.cancel().catch(() => {});
-          throw Error("HTTP " + response.status);
-        }
-        return response.text();
-      });
-      return JSON.parse(text);
-    } catch (error) {
-      signal.throwIfAborted();
-      const status = response?.status;
-      if (
-        i >= (options.maxRetries ?? 2) ||
-        error instanceof SyntaxError ||
-        (status && !response?.ok && !retryable(status))
-      )
-        throw error;
-      const wait = delay(response?.headers, i, options);
-      await sleep(signal, wait);
-    }
+
+function classifyTransportError(error: unknown) {
+  if (error instanceof AdapterError) {
+    return {
+      retryable: isRetryableStatus(error.status),
+      retryAfterMs: error.retryAfterMs,
+    };
   }
+  if (error instanceof SyntaxError) {
+    return { retryable: false };
+  }
+  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "NetworkError")) {
+    return { retryable: true };
+  }
+  if (error instanceof TypeError) {
+    return { retryable: true };
+  }
+  return { retryable: false };
+}
+
+export function postJson(
+  url: string,
+  apiKey: string | undefined,
+  payload: unknown,
+  options: TransportOptions,
+  signal: AbortSignal = new AbortController().signal,
+): Promise<JsonResponse> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  };
+
+  return runWithRetry(
+    async (_attempt, outerSignal) => {
+      // Disable ky's built-in throwHttpErrors so error bodies are streamed up to 4 KiB safely.
+      const response = await ky.post(url, {
+        headers,
+        json: payload,
+        retry: 0,
+        throwHttpErrors: false,
+        timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        signal: outerSignal,
+        fetch: options.fetch ?? globalThis.fetch,
+      });
+
+      if (!response.ok) {
+        const body = await readBodyPrefix(response.body, ERROR_BODY_MAX_BYTES).catch(() => "");
+        const detail = extractErrorDetail(body);
+        const status = response.status;
+        const retryAfterMs = parseRetryAfterMs(response.headers, options.maxRetryAfterMs);
+        throw new AdapterError(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`, {
+          status,
+          body,
+          retryAfterMs,
+        });
+      }
+
+      const rawText = await response.text();
+      return {
+        status: response.status,
+        data: JSON.parse(rawText) as unknown,
+        rawText,
+      };
+    },
+    options,
+    signal,
+    classifyTransportError,
+  );
 }

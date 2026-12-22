@@ -9,52 +9,84 @@ use axum::{
 };
 use serde_json::json;
 use std::sync::Arc;
-fn error(status: u16, code: &str, message: &str) -> Response {
+
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
     (
-        StatusCode::from_u16(status).unwrap(),
-        Json(json!({"error":{"code":code,"message":message}})),
+        status,
+        Json(json!({
+            "error": {
+                "code": code,
+                "message": message,
+            }
+        })),
     )
         .into_response()
 }
+
 impl DecisionEngine {
     pub fn router(self) -> Router {
         router(Arc::new(self))
     }
 }
+
 pub fn router(engine: Arc<DecisionEngine>) -> Router {
     Router::new()
         .route(
             "/v1/decisions",
-            post(move |body: Result<Bytes, BytesRejection>| async move {
-                let Ok(body) = body else {
-                    return error(413, "body_too_large", "Body exceeds 4 MiB");
-                };
-                let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                    return error(400, "invalid_json", "Invalid JSON");
-                };
-                let Ok(req) = serde_json::from_value::<Request>(v) else {
-                    return error(422, "invalid_request", "Invalid request");
-                };
-                match engine.decide(req).await {
-                    Ok(d) => Json(d).into_response(),
-                    Err(e) => error(
-                        match e {
-                            Error::Invalid(_) => 422,
-                            Error::Timeout => 504,
-                            _ => 502,
-                        },
-                        e.code(),
-                        &e.to_string(),
-                    ),
+            post(move |body: Result<Bytes, BytesRejection>| {
+                let engine = engine.clone();
+                async move {
+                    let Ok(body) = body else {
+                        return error_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "body_too_large",
+                            "Request body exceeds 4 MiB limit",
+                        );
+                    };
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_json",
+                            "Request body is not valid JSON",
+                        );
+                    };
+                    let Ok(req) = serde_json::from_value::<Request>(value) else {
+                        return error_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "validation_error",
+                            "Request body does not match decision request schema",
+                        );
+                    };
+                    match engine.decide(req).await {
+                        Ok(decision) => Json(decision).into_response(),
+                        Err(err) => {
+                            let (status, code) = match err {
+                                Error::Invalid(_) => {
+                                    (StatusCode::UNPROCESSABLE_ENTITY, "validation_error")
+                                }
+                                Error::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+                                _ => (StatusCode::BAD_GATEWAY, "upstream_error"),
+                            };
+                            error_response(status, code, &err.to_string())
+                        }
+                    }
                 }
             }),
         )
-        .fallback(|| async { error(404, "not_found", "Not found") })
+        .fallback(|| async {
+            error_response(StatusCode::NOT_FOUND, "not_found", "Endpoint not found")
+        })
         .method_not_allowed_fallback(|| async {
             (
                 [("allow", "POST")],
-                error(405, "method_not_allowed", "Expected POST"),
+                error_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                    "Only POST is allowed for /v1/decisions",
+                ),
             )
         })
-        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }

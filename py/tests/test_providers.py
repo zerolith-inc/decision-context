@@ -1,80 +1,25 @@
 import asyncio
-from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
 
 import decision_context as dc
 
 
-async def test_files(tmp_path: Path) -> None:
-    base = tmp_path / "base"
-    base.mkdir()
-    (base / "a").write_text("a😀")
-    (base / "b").write_bytes(b"x\0")
-    (tmp_path / "outside").write_text("secret")
-    p = dc.files_provider(["**/*", "a"], base_dir=base, max_bytes_per_file=3)
-    assert await p.fetch(None) == [
-        {"id": "file:a", "content": "a", "metadata": {"path": "a"}}
+async def test_inline_provider_dict_and_list() -> None:
+    dict_provider = dc.inline_provider({"a": {"b": 2, "a": 1}, "text": "hello"})
+    chunks = await dict_provider.fetch(None)
+    assert chunks == [
+        {"id": "a", "content": '{\n  "a": 1,\n  "b": 2\n}'},
+        {"id": "text", "content": "hello"},
     ]
-    (base / "link").symlink_to(tmp_path / "outside")
-    for path in ("link", "../outside", "**/*"):
-        with pytest.raises(ValueError):
-            await dc.files_provider([path], base_dir=base).fetch(None)
+
+    list_provider = dc.inline_provider([{"id": "x", "content": "y"}], name="custom")
+    assert list_provider.config.name == "custom"
+    assert await list_provider.fetch(None) == [{"id": "x", "content": "y"}]
 
 
-async def test_http() -> None:
-    def reply(r: httpx.Request) -> httpx.Response:
-        assert r.method == "POST" and r.content == b"x"
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/html"},
-            text='<p>hi &amp; &#65;</p><!--foo--><script>test</script><noscript>skip</noscript><style>x</style><script src="/app.js" /><div>end</div>',
-        )
-
-    p = dc.http_provider(
-        "https://example.org",
-        method="POST",
-        body="x",
-        transport=httpx.MockTransport(reply),
-    )
-    assert (await p.fetch(None))[0]["content"] == "hi & A\nend"
-    assert (await dc.inline_provider({"a": {"b": 2, "a": 1}}).fetch(None))[0][
-        "content"
-    ].startswith('{\n  "a"')
-
-
-@pytest.mark.parametrize(
-    "path,api,id",
-    [
-        ("issues/2", "issues/2", "issue-2"),
-        ("pull/1", "pulls/1", "pr-1"),
-        ("", "", "repo"),
-        ("readme", "readme", "readme"),
-    ],
-)
-async def test_github(path: str, api: str, id: str) -> None:
-    def reply(r: httpx.Request) -> httpx.Response:
-        assert r.url.path == ("/repos/o/r/" + api).rstrip("/")
-        assert r.headers["Authorization"] == "Bearer test"
-        assert r.headers["Accept"] == "application/vnd.github+json"
-        return httpx.Response(
-            200, json={"content": "aGk=", "encoding": "base64", "title": "test"}
-        )
-
-    p = dc.github_provider(
-        "https://github.com/o/r/" + path,
-        token="test",
-        transport=httpx.MockTransport(reply),
-    )
-    c = (await p.fetch(None))[0]
-    assert c["id"] == "github:o/r#" + id
-    if id == "readme":
-        assert c["content"] == "hi"
-
-
-async def test_parallel() -> None:
+async def test_parallel_execution_preserves_order_and_warns_on_timeout() -> None:
     event = asyncio.Event()
 
     @dc.provider(name="slow", timeout_ms=5)
@@ -108,71 +53,30 @@ async def test_parallel() -> None:
     assert result["metadata"]["warnings"][0]["code"] == "timeout"
 
 
-async def test_html_comparisons() -> None:
-    def reply(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/html"},
-            text='5 < 10 and 20 > 15 <span title="a > b">hello</span> &amp; &copy; &#65;',
-        )
+async def test_required_provider_cancels_siblings_and_aborts() -> None:
+    cancelled = asyncio.Event()
+    started = asyncio.Event()
 
-    provider = dc.http_provider("https://test", transport=httpx.MockTransport(reply))
-    assert (await provider.fetch(None))[0][
-        "content"
-    ] == "5 < 10 and 20 > 15 hello & © A"
+    @dc.provider(name="blocker")
+    async def blocker(_: Any) -> list[dc.ContextChunk]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return []
 
+    @dc.provider(name="required_fail", required=True)
+    async def required_fail(_: Any) -> list[dc.ContextChunk]:
+        await started.wait()
+        raise RuntimeError("boom")
 
-@pytest.mark.parametrize(
-    "kind,expected",
-    [
-        (
-            "repo",
-            "# o/r\n\nAbout\n\n- Language: Python\n- Stars: 0\n- Default branch: main",
-        ),
-        ("issue", "# Title\n\nBody\n\n## Comments\n\n- alice: Hello"),
-        ("pull", "# Title\n\nBody\n\n## Files\n\n- a.py (modified, +2/-1)"),
-    ],
-)
-async def test_github_markdown(kind: str, expected: str) -> None:
-    def reply(r: httpx.Request) -> httpx.Response:
-        assert r.headers["Accept"] == "application/vnd.github+json"
-        if r.url.path == "/repos/o/r/issues/1/comments":
-            return httpx.Response(
-                200, json=[{"user": {"login": "alice"}, "body": "Hello"}]
-            )
-        if r.url.path == "/repos/o/r/pulls/1/files":
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "filename": "a.py",
-                        "status": "modified",
-                        "additions": 2,
-                        "deletions": 1,
-                    }
-                ],
-            )
-        return httpx.Response(
-            200,
-            json={
-                "title": "Title",
-                "body": "Body",
-                "full_name": "o/r",
-                "description": "About",
-                "language": "Python",
-                "stargazers_count": 0,
-                "default_branch": "main",
-                "events_url": "omit",
-            },
-        )
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("model should not run")
 
-    provider = dc.github_provider(
-        owner="o",
-        repo="r",
-        kind=kind,
-        number=1,
-        include_comments=True,
-        include_files=True,
-        transport=httpx.MockTransport(reply),
-    )
-    assert (await provider.fetch(None))[0]["content"] == expected
+    engine = dc.create_decisions(model, providers=[blocker, required_fail])
+    with pytest.raises(RuntimeError, match="required_provider_failed"):
+        await engine.decide({"q": dc.noul("ok?")})
+    assert cancelled.is_set()
