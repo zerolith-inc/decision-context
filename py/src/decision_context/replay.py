@@ -1,30 +1,10 @@
-import hashlib
-import json
 from collections.abc import Iterable
 
-from .router import resolve, routed
-from .types import (
-    DecisionTrace,
-    Distribution,
-    Questions,
-    ReplayReport,
-    Thresholds,
-    canonical,
-    replace_surrogates,
-)
+from .router import resolve_thresholds, route_answer
+from .types import DecisionTrace, Distribution, ReplayReport, Thresholds
 
 
-def compute_input_hash(state: str, questions: Questions) -> str:
-    data = json.dumps(
-        {"state": state, "questions": canonical(questions)},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(replace_surrogates(data).encode()).hexdigest()
-
-
-def distribution() -> Distribution:
+def _empty_distribution() -> Distribution:
     return {
         "total": 0,
         "counts": {"accepted": 0, "rejected": 0, "uncertain": 0, "refusal": 0},
@@ -33,26 +13,32 @@ def distribution() -> Distribution:
 
 
 def replay(traces: Iterable[DecisionTrace], thresholds: Thresholds) -> ReplayReport:
-    t = resolve(thresholds)
-    total = uncalibrated = 0
-    overall = distribution()
-    by: dict[str, Distribution] = {}
+    resolved = resolve_thresholds(thresholds)
+    total_traces = 0
+    uncalibrated_traces = 0
+    overall = _empty_distribution()
+    by_question: dict[str, Distribution] = {}
+
     for trace in traces:
-        total += 1
-        uncalibrated += not trace["calibrated"]
-        for k, a in trace["answers"].items():
-            status = routed(a, t)["status"]
-            for d in (overall, by.setdefault(k, distribution())):
-                d["total"] += 1
-                d["counts"][status] += 1
-    for d in (overall, *by.values()):
-        d["rates"] = {k: v / (d["total"] or 1) for k, v in d["counts"].items()}
+        total_traces += 1
+        if not trace["calibrated"]:
+            uncalibrated_traces += 1
+        for key, answer in trace["answers"].items():
+            status = route_answer(answer, resolved)["status"]
+            for dist in (overall, by_question.setdefault(key, _empty_distribution())):
+                dist["total"] += 1
+                dist["counts"][status] += 1
+
+    for dist in (overall, *by_question.values()):
+        denom = dist["total"] or 1
+        dist["rates"] = {key: count / denom for key, count in dist["counts"].items()}
+
     return {
-        "thresholds": t,
-        "totalTraces": total,
-        "uncalibratedTraces": uncalibrated,
+        "thresholds": resolved,
+        "totalTraces": total_traces,
+        "uncalibratedTraces": uncalibrated_traces,
         "totalAnswers": overall["total"],
         "counts": overall["counts"],
         "rates": overall["rates"],
-        "byQuestion": by,
+        "byQuestion": by_question,
     }
