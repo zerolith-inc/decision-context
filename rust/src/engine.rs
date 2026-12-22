@@ -129,9 +129,7 @@ impl DecisionEngine {
     }
     pub async fn decide(&self, r: Request) -> Result<Decision, Error> {
         let start = Instant::now();
-        if !(1..=100).contains(&r.questions.len()) || r.questions.contains_key("") {
-            return Err(Error::Invalid("invalid_questions"));
-        }
+        validate_questions(&r.questions)?;
         if r.state_budget.max_chars == 0 {
             return Err(Error::Invalid("invalid_budget"));
         }
@@ -148,7 +146,6 @@ impl DecisionEngine {
             return Err(Error::Invalid("invalid_provider"));
         }
         for q in r.questions.values() {
-            q.validate()?;
             self.thresholds
                 .resolve(r.thresholds)
                 .resolve(q.thresholds)

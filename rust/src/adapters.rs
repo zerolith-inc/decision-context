@@ -33,7 +33,27 @@ where
     Fut: Future<Output = Result<ModelOutput, Error>> + Send + 'static,
 {
     fn decide(&self, input: ModelInput) -> Task<'_, ModelOutput> {
-        Box::pin((self.0)(input))
+        Box::pin(async move {
+            let input = input.prepare()?;
+            let config = AdapterConfig::default();
+            let mut attempt = 0;
+            loop {
+                match (self.0)(input.clone()).await {
+                    Err(e) if attempt < config.max_retries && e.retryable() => {
+                        tokio::time::sleep(config.backoff(attempt)).await;
+                        attempt += 1;
+                    }
+                    result => {
+                        let mut output = result?;
+                        for (name, q) in &input.questions {
+                            let answer = output.answers.get_mut(name).ok_or(Error::Protocol)?;
+                            validate_answer(answer, q)?;
+                        }
+                        return Ok(output);
+                    }
+                }
+            }
+        })
     }
 }
 pub fn define_adapter<F, Fut>(f: F) -> Arc<dyn ModelAdapter>
@@ -182,12 +202,43 @@ fn sanitize(s: &str) -> String {
         })
         .collect()
 }
-fn clean(v: &mut Value) {
-    match v {
-        Value::String(s) => *s = sanitize(s),
-        Value::Object(m) => m.values_mut().for_each(clean),
-        Value::Array(a) => a.iter_mut().for_each(clean),
-        _ => {}
+impl ModelInput {
+    fn prepare(mut self) -> Result<Self, Error> {
+        validate_questions(&self.questions)?;
+        self.state = sanitize(&self.state);
+        for q in self.questions.values_mut() {
+            *q = q.wire();
+            let clean = |s: &mut String| *s = sanitize(s);
+            if let Some(text) = &mut q.instructions {
+                clean(text);
+            }
+            match &mut q.kind {
+                Kind::Noul { criteria: Some(c) } | Kind::Choice { criteria: c } => {
+                    c.values_mut().flatten().for_each(clean)
+                }
+                Kind::Score { criteria } => criteria.iter_mut().for_each(clean),
+                _ => {}
+            }
+        }
+        Ok(self)
+    }
+}
+impl Error {
+    fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Transport | Self::Status(408 | 429 | 500..=599)
+        )
+    }
+}
+impl AdapterConfig {
+    fn backoff(&self, attempt: u32) -> Duration {
+        let backoff = self
+            .backoff_initial_ms
+            .saturating_mul(1u64.checked_shl(attempt).unwrap_or(u64::MAX))
+            .min(self.backoff_max_ms);
+        let rand = RandomState::new().hash_one(attempt) as f64 / u64::MAX as f64;
+        Duration::from_millis((backoff as f64 * (1. - rand * self.backoff_jitter)).round() as u64)
     }
 }
 fn object(properties: Value) -> Value {
@@ -256,7 +307,6 @@ impl Gateway {
                     .unwrap_or(if self.compat { 30000 } else { 10000 }),
             );
         let mut attempt = 0;
-        let mut backoff = c.backoff_initial_ms.min(c.backoff_max_ms);
         loop {
             let mut req = self.client.post(url).timeout(timeout).json(body);
             if let Some(key) = &c.api_key
@@ -274,7 +324,7 @@ impl Gateway {
                 },
                 Ok(r) => {
                     let status = r.status().as_u16();
-                    if !matches!(status, 408 | 429 | 500..=599) {
+                    if !Error::Status(status).retryable() {
                         return Err(Error::Status(status));
                     }
                     delay = retry_after(r.headers(), c.max_retry_after_ms);
@@ -284,18 +334,12 @@ impl Gateway {
             if attempt >= c.max_retries {
                 return result;
             }
-            let wait = delay.unwrap_or_else(|| {
-                let rand = RandomState::new().hash_one(attempt) as f64 / u64::MAX as f64;
-                Duration::from_millis(
-                    (backoff as f64 * (1. - rand * c.backoff_jitter)).round() as u64
-                )
-            });
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(delay.unwrap_or_else(|| c.backoff(attempt))).await;
             attempt += 1;
-            backoff = backoff.saturating_mul(2).min(c.backoff_max_ms);
         }
     }
     async fn run(&self, input: ModelInput) -> Result<ModelOutput, Error> {
+        let input = input.prepare()?;
         let c = &self.config;
         let base = c.base_url.as_ref().unwrap().trim_end_matches('/');
         let model = input.model.or_else(|| c.model.clone()).unwrap();
@@ -316,8 +360,7 @@ impl Gateway {
         } else {
             format!("{base}{suffix}")
         };
-        let mut body = json!({"state":input.state,"questions":input.questions.iter().map(|(k,q)|(k.clone(),q.wire())).collect::<Map<_>>()});
-        clean(&mut body);
+        let mut body = json!({"state":input.state,"questions":input.questions});
         if self.compat {
             let format = if c.json_object {
                 json!({"type":"json_object"})
@@ -411,39 +454,82 @@ fn normalize(v: &Value, q: &Question) -> Result<RawAnswer, Error> {
         .as_object()
         .or_else(|| v["scores"].as_object())
         .ok_or(Error::Protocol)?;
-    if probs.is_empty() {
-        return Err(Error::Protocol);
-    }
-    let mut probabilities = Map::new();
-    for (k, p) in probs {
-        let key = if let Kind::Score { criteria } = &q.kind {
-            criteria
-                .iter()
-                .position(|label| label == k)
-                .or_else(|| k.parse::<usize>().ok().filter(|i| *i < criteria.len()))
-                .ok_or(Error::Protocol)?
-                .to_string()
-        } else {
-            k.clone()
-        };
-        probabilities.insert(key, p.as_f64().ok_or(Error::Protocol)?);
-    }
+    let probabilities: Map<f64> = probs
+        .iter()
+        .map(|(k, p)| Ok((k.clone(), p.as_f64().ok_or(Error::Protocol)?)))
+        .collect::<Result<_, Error>>()?;
     let confidence = v["confidence"]
         .as_f64()
         .unwrap_or_else(|| probabilities.values().copied().fold(0., f64::max))
         .clamp(0., 1.);
-    if matches!(q.kind, Kind::Choice { .. }) {
-        Ok(RawAnswer::Choice {
+    let mut answer = if matches!(q.kind, Kind::Choice { .. }) {
+        RawAnswer::Choice {
             choice: v["choice"].as_str().ok_or(Error::Protocol)?.into(),
             probabilities,
             confidence,
-        })
+        }
     } else {
-        Ok(RawAnswer::Score {
+        RawAnswer::Score {
             score: v["score"].as_f64().ok_or(Error::Protocol)?,
             probabilities,
             confidence,
-        })
+        }
+    };
+    validate_answer(&mut answer, q)?;
+    Ok(answer)
+}
+
+fn validate_answer(answer: &mut RawAnswer, q: &Question) -> Result<(), Error> {
+    match (answer, &q.kind) {
+        (RawAnswer::Refusal { .. }, _) => Ok(()),
+        (RawAnswer::Noul { noul }, Kind::Noul { .. }) if (0.0..=1.0).contains(noul) => Ok(()),
+        (
+            RawAnswer::Choice {
+                choice,
+                probabilities,
+                confidence,
+            },
+            Kind::Choice { criteria },
+        ) if criteria.contains_key(choice)
+            && !probabilities.is_empty()
+            && confidence.is_finite()
+            && probabilities
+                .iter()
+                .all(|(k, p)| criteria.contains_key(k) && p.is_finite()) =>
+        {
+            Ok(())
+        }
+        (
+            RawAnswer::Score {
+                score,
+                probabilities,
+                confidence,
+            },
+            Kind::Score { criteria },
+        ) if score.is_finite()
+            && confidence.is_finite()
+            && !probabilities.is_empty()
+            && probabilities.values().all(|p| p.is_finite()) =>
+        {
+            // Numeric labels can overlap indexes. Interpret the entire map in one namespace.
+            if !probabilities.keys().all(|k| {
+                matches!(k.as_bytes(), [b'0'..=b'9'])
+                    && usize::from(k.as_bytes()[0] - b'0') < criteria.len()
+            }) {
+                *probabilities = std::mem::take(probabilities)
+                    .into_iter()
+                    .map(|(label, p)| {
+                        let index = criteria
+                            .iter()
+                            .position(|v| v == &label)
+                            .ok_or(Error::Protocol)?;
+                        Ok((index.to_string(), p))
+                    })
+                    .collect::<Result<_, Error>>()?;
+            }
+            Ok(())
+        }
+        _ => Err(Error::Protocol),
     }
 }
 
@@ -481,5 +567,29 @@ mod tests {
             normalize(&json!({"refusal":true}), &q),
             Ok(RawAnswer::Refusal { .. })
         ));
+    }
+    #[test]
+    fn numeric_labels_and_indexes() {
+        let q = Question::score(vec!["1".into(), "2".into()]);
+        for probabilities in [json!({"0":0.9,"1":0.1}), json!({"1":0.9,"2":0.1})] {
+            let answer = normalize(&json!({"score":0,"probabilities":probabilities}), &q).unwrap();
+            assert_eq!(json!(answer)["probabilities"], json!({"0":0.9,"1":0.1}));
+        }
+        for p in [json!({"0":0.9,"2":0.1}), json!({"01":1})] {
+            assert!(matches!(
+                normalize(&json!({"score":0,"probabilities":p}), &q),
+                Err(Error::Protocol)
+            ));
+        }
+    }
+    #[test]
+    fn undeclared_choices() {
+        let q = Question::choice([("a".into(), None), ("b".into(), None)].into());
+        for answer in [
+            json!({"choice":"x","scores":{"a":1}}),
+            json!({"choice":"a","scores":{"x":1}}),
+        ] {
+            assert!(matches!(normalize(&answer, &q), Err(Error::Protocol)));
+        }
     }
 }

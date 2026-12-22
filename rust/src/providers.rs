@@ -247,78 +247,64 @@ impl HttpProvider {
     }
 }
 provider!(HttpProvider);
-fn entity(name: &str) -> Option<char> {
-    Some(match name {
-        "amp" => '&',
-        "quot" => '"',
-        "apos" => '\'',
-        "lt" => '<',
-        "gt" => '>',
-        "nbsp" => ' ',
-        "copy" => '©',
-        "reg" => '®',
-        "mdash" => '—',
-        "ndash" => '–',
-        "hellip" => '…',
-        _ => {
-            let s = name.strip_prefix('#')?;
-            let n = if let Some(hex) = s.strip_prefix(['x', 'X']) {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                s.parse().ok()?
-            };
-            char::from_u32(n)?
-        }
-    })
-}
-fn html_text(mut s: &str) -> String {
+fn html_text(s: &str) -> String {
+    use html5gum::{DefaultEmitter, Token, Tokenizer};
+    let mut emitter = DefaultEmitter::default();
+    emitter.naively_switch_states(true);
     let mut out = String::new();
-    while !s.is_empty() {
-        if s.starts_with("<!--") {
-            s = s.split_once("-->").map_or("", |x| x.1);
-            continue;
-        }
-        if s.starts_with('<')
-            && let Some((tag, rest)) = s.split_once('>')
-        {
-            s = rest;
-            let name = tag[1..]
-                .trim()
-                .trim_matches('/')
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            match name.as_str() {
-                "script" | "style" | "noscript" if !tag.starts_with("</") => {
-                    let end = format!("</{name}>");
-                    s = s
-                        .match_indices('<')
-                        .find_map(|(i, _)| {
-                            s.get(i..i + end.len())
-                                .filter(|x| x.eq_ignore_ascii_case(&end))
-                                .map(|_| &s[i + end.len()..])
-                        })
-                        .unwrap_or("")
-                }
-                "br" | "div" | "p" | "section" | "article" | "header" | "footer" | "main"
-                | "nav" | "li" | "hr" | "ul" | "ol" | "table" | "tr" | "td" | "th" | "pre"
-                | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => out.push('\n'),
-                _ => {}
+    let mut hidden = None;
+    for token in Tokenizer::new_with_emitter(s, emitter).flatten() {
+        let name = match token {
+            Token::EndTag(tag) if hidden.as_ref() == Some(&tag.name) => {
+                hidden = None;
+                continue;
             }
-            continue;
+            _ if hidden.is_some() => continue,
+            Token::StartTag(tag) if matches!(&tag.name[..], b"script" | b"style" | b"noscript") => {
+                hidden = Some(tag.name);
+                continue;
+            }
+            Token::StartTag(tag) => tag.name,
+            Token::EndTag(tag) => tag.name,
+            Token::String(text) => {
+                out.extend(
+                    String::from_utf8_lossy(&text.value)
+                        .chars()
+                        .map(|c| if c.is_whitespace() { ' ' } else { c }),
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        if matches!(
+            String::from_utf8_lossy(&name).as_ref(),
+            "br" | "div"
+                | "p"
+                | "section"
+                | "article"
+                | "header"
+                | "footer"
+                | "main"
+                | "nav"
+                | "li"
+                | "hr"
+                | "ul"
+                | "ol"
+                | "table"
+                | "tr"
+                | "td"
+                | "th"
+                | "pre"
+                | "blockquote"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        ) {
+            out.push('\n');
         }
-        if s.starts_with('&')
-            && let Some(end) = s.bytes().take(16).position(|x| x == b';')
-            && let Some(c) = entity(&s[1..end])
-        {
-            out.push(c);
-            s = &s[end + 1..];
-            continue;
-        }
-        let c = s.chars().next().unwrap();
-        out.push(if c.is_whitespace() { ' ' } else { c });
-        s = &s[c.len_utf8()..];
     }
     out.lines()
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -416,3 +402,13 @@ impl GitHubProvider {
     }
 }
 provider!(GitHubProvider);
+
+#[test]
+fn html_visible_text() {
+    assert_eq!(
+        html_text(
+            r#"<p>5 < 10 and 20 > 15</p><span title="a > b">hi</span><!--hide--><script>if(a<b){}</script><style>x</style><noscript>no</noscript><div>&eacute;&NotEqualTilde;&#x41;&#66;</div>"#
+        ),
+        "5 < 10 and 20 > 15\nhi\né≂\u{338}AB"
+    );
+}

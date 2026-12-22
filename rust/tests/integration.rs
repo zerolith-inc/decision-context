@@ -324,3 +324,129 @@ async fn cancellation_during_retry() {
             .is_err()
     );
 }
+
+fn input(questions: Questions) -> ModelInput {
+    ModelInput {
+        state: "a\0b".into(),
+        questions,
+        model: None,
+    }
+}
+
+#[tokio::test]
+async fn direct_batch_validation() {
+    let gateway = TypeSafeAdapter::new(AdapterConfig {
+        base_url: Some("invalid".into()),
+        ..Default::default()
+    });
+    let custom = define_adapter(|_| async { Err(Error::Protocol) });
+    for adapter in [&gateway as &dyn ModelAdapter, custom.as_ref()] {
+        for questions in [
+            Questions::new(),
+            [("".into(), Question::noul("?"))].into(),
+            [("q".into(), Question::score(vec![]))].into(),
+            (0..101)
+                .map(|i| (i.to_string(), Question::noul("?")))
+                .collect(),
+        ] {
+            assert!(matches!(
+                adapter.decide(input(questions)).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_wire_and_missing_answer() {
+    let adapter = define_adapter(|i| async move {
+        assert_eq!(i.state, "a b");
+        assert!(i.questions["q"].thresholds.is_none());
+        assert_eq!(i.questions["q"].instructions.as_deref(), Some("test "));
+        assert_eq!(json!(i.questions["s"])["criteria"], json!(["a ", "b"]));
+        Ok(ModelOutput::new("m", true, Map::new()))
+    });
+    let mut q = request().questions;
+    q.insert(
+        "s".into(),
+        Question::score(vec!["a\u{80}".into(), "b".into()]),
+    );
+    assert!(matches!(
+        adapter.decide(input(q)).await,
+        Err(Error::Protocol)
+    ));
+}
+
+#[tokio::test]
+async fn custom_retry_limit_and_cancellation() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    for (status, expected) in [(429, 3), (400, 1)] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let adapter = define_adapter(move |_| {
+            count.fetch_add(1, SeqCst);
+            async move { Err(Error::Status(status)) }
+        });
+        let run = || adapter.decide(input(request().questions));
+        if status == 429 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), run())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(calls.swap(0, SeqCst), 1);
+        }
+        assert!(matches!(run().await,Err(Error::Status(s)) if s==status));
+        assert_eq!(calls.load(SeqCst), expected);
+    }
+}
+
+#[tokio::test]
+async fn custom_answer_validation() {
+    for (question, answer) in [
+        (
+            Question::choice([("a".into(), None), ("b".into(), None)].into()),
+            json!({"type":"choice","choice":"x","confidence":1,"probabilities":{"a":1}}),
+        ),
+        (
+            Question::score(vec!["a".into(), "b".into()]),
+            json!({"type":"score","score":1,"confidence":1,"probabilities":{"2":1}}),
+        ),
+    ] {
+        let adapter = define_adapter(move |_| {
+            let answer = from_value(answer.clone()).unwrap();
+            async move { Ok(ModelOutput::new("m", true, [("q".into(), answer)].into())) }
+        });
+        assert!(matches!(
+            adapter.decide(input([("q".into(), question)].into())).await,
+            Err(Error::Protocol)
+        ));
+    }
+}
+
+#[test]
+fn unsupported_noul_key() {
+    assert!(
+        from_value::<Question>(json!({"type":"noul","criteria":{"true":"ok","other":"bad"}}))
+            .is_err()
+    );
+    let mut q = Question::noul("test");
+    q.kind = Kind::Noul {
+        criteria: Some([("true".into(), Some("ok".into())), ("other".into(), None)].into()),
+    };
+    assert!(matches!(q.validate(), Err(Error::Invalid(_))));
+}
+
+#[tokio::test]
+async fn resolve_question_before_validating_thresholds() {
+    let mut r = request();
+    r.thresholds = Some(Override {
+        reject: Some(0.85),
+        accept: None,
+    });
+    let result = engine().decide(r).await.unwrap();
+    assert_eq!(
+        json!(result.answers["q"].thresholds),
+        json!({"accept":0.9,"reject":0.85})
+    );
+}

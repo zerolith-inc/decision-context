@@ -10,6 +10,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json","rust
 tokio = { version = "1", features = ["rt","time","macros"] }
 sha2 = "0.10"
 glob = "0.3"
+html5gum = { version = "0.8", default-features = false }
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 httpdate = "1"
