@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import math
 import os
@@ -54,7 +55,9 @@ def normalize(a: Obj, q: Obj, source: _Source) -> RawAnswer:
             "noul": probability(a["noul"], clamp=source == "system_one"),
         }
     custom = source == "custom"
-    scores = a.get("probabilities", None if custom else a.get("scores"))
+    scores = a.get("probabilities")
+    if scores is None and not custom:
+        scores = a.get("scores")
     if not isinstance(scores, dict) or not scores:
         raise ValueError("invalid_probabilities")
     criteria = q["criteria"]
@@ -125,7 +128,7 @@ class Adapter:
             elif isinstance(c, dict):
                 q["criteria"] = {k: sanitize(v) if v else v for k, v in c.items()}
         result = await self.fn(
-            {"state": sanitize(state), "questions": wire, "model": model}
+            {"state": sanitize(state), "questions": copy.deepcopy(wire), "model": model}
         )
         try:
             if (
@@ -148,23 +151,20 @@ class Adapter:
             raise AdapterProtocolError() from e
 
 
-def define_adapter(
-    fn: Callable[[Obj], Awaitable[Obj]],
+def _with_retries(
+    fn: Callable[[], Awaitable[Obj]],
     *,
-    max_retries: int = 2,
-    backoff_initial_ms: int = 500,
-    backoff_max_ms: int = 5000,
-    backoff_jitter: float = 0.25,
-    max_retry_after_ms: int = 60000,
-) -> Adapter:
-    if type(max_retries) is not int or max_retries < 0:
-        raise ValueError("invalid_adapter_config")
-
-    async def invoke(req: Obj) -> Obj:
+    max_retries: int,
+    backoff_initial_ms: int,
+    backoff_max_ms: int,
+    backoff_jitter: float,
+    max_retry_after_ms: int,
+) -> Awaitable[Obj]:
+    async def run() -> Obj:
         attempt = 0
         while True:
             try:
-                return await fn(req)
+                return await fn()
             except (
                 AdapterError,
                 httpx.HTTPStatusError,
@@ -195,6 +195,31 @@ def define_adapter(
                 )
             )
             attempt += 1
+
+    return run()
+
+
+def define_adapter(
+    fn: Callable[[Obj], Awaitable[Obj]],
+    *,
+    max_retries: int = 2,
+    backoff_initial_ms: int = 500,
+    backoff_max_ms: int = 5000,
+    backoff_jitter: float = 0.25,
+    max_retry_after_ms: int = 60000,
+) -> Adapter:
+    if type(max_retries) is not int or max_retries < 0:
+        raise ValueError("invalid_adapter_config")
+
+    async def invoke(req: Obj) -> Obj:
+        return await _with_retries(
+            lambda: fn(copy.deepcopy(req)),
+            max_retries=max_retries,
+            backoff_initial_ms=backoff_initial_ms,
+            backoff_max_ms=backoff_max_ms,
+            backoff_jitter=backoff_jitter,
+            max_retry_after_ms=max_retry_after_ms,
+        )
 
     return Adapter(invoke)
 
@@ -325,6 +350,8 @@ def _adapter(
         raise ValueError("missing_account_id")
     if response_format not in ("json_schema", "json_object"):
         raise ValueError("invalid_adapter_config")
+    if type(max_retries) is not int or max_retries < 0:
+        raise ValueError("invalid_adapter_config")
     root = (base_url or base).rstrip("/")
     seconds = (
         timeout_ms if timeout_ms is not None else 30000 if compat else 10000
@@ -342,57 +369,63 @@ def _adapter(
             payload = chat_payload(payload, response_format)
         if cloud:
             payload.pop("model")
-        async with session(client, transport) as http:
+
+        async def send_once(http: httpx.AsyncClient) -> Obj:
             async with asyncio.timeout(seconds):
                 r = await http.post(url, json=payload, headers=headers, timeout=seconds)
             r.raise_for_status()
-        data = r.json()
-        if cloud and "success" in data:
-            if not data["success"]:
-                raise RuntimeError("cloudflare_error")
-            data = data["result"]
-        answers = (
-            chat_answers(data, req["questions"])
-            if compat
-            else data.get("answers", data)
-        )
-        result: Obj = {
-            "model": data.get("model") or chosen,
-            "calibrated": not compat,
-            "answers": answers,
-        }
-        if "usage" in data:
-            usage = data["usage"] or {}
-            result["usage"] = {
-                k: v
-                for k, v in (
-                    (
-                        "inputTokens",
-                        usage.get(
-                            "inputTokens",
-                            usage.get("input_tokens", usage.get("prompt_tokens")),
-                        ),
-                    ),
-                    (
-                        "outputTokens",
-                        usage.get(
-                            "outputTokens",
-                            usage.get("output_tokens", usage.get("completion_tokens")),
-                        ),
-                    ),
-                )
-                if v is not None
+            data = r.json()
+            if cloud and "success" in data:
+                if not data["success"]:
+                    raise RuntimeError("cloudflare_error")
+                data = data["result"]
+            answers = (
+                chat_answers(data, req["questions"])
+                if compat
+                else data.get("answers", data)
+            )
+            result: Obj = {
+                "model": data.get("model") or chosen,
+                "calibrated": not compat,
+                "answers": answers,
             }
-        return result
+            if "usage" in data:
+                usage = data["usage"] or {}
+                result["usage"] = {
+                    k: v
+                    for k, v in (
+                        (
+                            "inputTokens",
+                            usage.get(
+                                "inputTokens",
+                                usage.get("input_tokens", usage.get("prompt_tokens")),
+                            ),
+                        ),
+                        (
+                            "outputTokens",
+                            usage.get(
+                                "outputTokens",
+                                usage.get(
+                                    "output_tokens", usage.get("completion_tokens")
+                                ),
+                            ),
+                        ),
+                    )
+                    if v is not None
+                }
+            return result
 
-    adapter = define_adapter(
-        decide,
-        max_retries=max_retries,
-        backoff_initial_ms=backoff_initial_ms,
-        backoff_max_ms=backoff_max_ms,
-        backoff_jitter=backoff_jitter,
-        max_retry_after_ms=max_retry_after_ms,
-    )
+        async with session(client, transport) as http:
+            return await _with_retries(
+                lambda: send_once(http),
+                max_retries=max_retries,
+                backoff_initial_ms=backoff_initial_ms,
+                backoff_max_ms=backoff_max_ms,
+                backoff_jitter=backoff_jitter,
+                max_retry_after_ms=max_retry_after_ms,
+            )
+
+    adapter = Adapter(decide)
     adapter._source = "openai_compat" if compat else "system_one"
     return adapter
 

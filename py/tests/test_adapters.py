@@ -377,3 +377,69 @@ async def test_custom_score_requires_normalized_fields(fields: dict[str, Any]) -
 
     with pytest.raises(dc.AdapterProtocolError):
         await model.decide("", {"s": questions["s"]})
+
+
+async def test_retry_keeps_injected_transport_open() -> None:
+    class StrictTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.closed = False
+            self.calls = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if self.closed:
+                raise RuntimeError("transport is closed")
+            self.calls += 1
+            if self.calls == 1:
+                return httpx.Response(429, headers={"retry-after-ms": "0"})
+            return httpx.Response(
+                200,
+                json={
+                    "model": "jev-latest",
+                    "answers": {"q": {"type": "noul", "noul": 0.9}},
+                },
+            )
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    transport = StrictTransport()
+    adapter = dc.typesafe_adapter(api_key="k", transport=transport)
+    out = await adapter.decide("ctx", {"q": questions["q"]})
+    assert out["answers"]["q"]["noul"] == 0.9
+    assert transport.calls == 2
+    assert transport.closed
+
+
+async def test_null_probabilities_falls_back_to_scores() -> None:
+    def reply(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "jev-latest",
+                "answers": {
+                    "c": {
+                        "type": "choice",
+                        "choice": "a",
+                        "probabilities": None,
+                        "scores": {"a": 0.85, "b": 0.15},
+                    }
+                },
+            },
+        )
+
+    adapter = dc.typesafe_adapter(api_key="k", transport=httpx.MockTransport(reply))
+    out = await adapter.decide("ctx", {"c": questions["c"]})
+    assert out["answers"]["c"]["probabilities"] == {"a": 0.85, "b": 0.15}
+    assert out["answers"]["c"]["confidence"] == 0.85
+
+
+async def test_custom_adapter_mutating_questions_still_enforces_missing_answer() -> (
+    None
+):
+    @dc.define_adapter
+    async def model(req: dict[str, Any]) -> dict[str, Any]:
+        req["questions"].clear()
+        return {"model": "m", "calibrated": True, "answers": {}}
+
+    with pytest.raises(dc.AdapterProtocolError):
+        await model.decide("ctx", {"q": questions["q"]})
