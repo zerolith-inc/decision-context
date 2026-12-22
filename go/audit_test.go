@@ -141,3 +141,32 @@ func TestNullProbability(t *testing.T) {
 		t.Error("accepted null probability")
 	}
 }
+
+type retryableTransportErr struct{}
+
+func (retryableTransportErr) Error() string   { return "transient failure" }
+func (retryableTransportErr) Retryable() bool { return true }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestBuiltinMaxRetriesZeroNoOuterRetry(t *testing.T) {
+	attempts := 0
+	zero := 0
+	a := TypeSafeAdapter(AdapterConfig{
+		BaseURL:    "https://example.invalid",
+		APIKey:     "test",
+		MaxRetries: &zero,
+		Client: &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				attempts++
+				return nil, retryableTransportErr{}
+			}),
+		},
+	})
+	_, err := a.Decide(t.Context(), AdapterInput{Questions: Questions{"q": Noul("ok?")}})
+	if err == nil || attempts != 1 {
+		t.Fatalf("attempts=%d err=%v (want 1 attempt and error)", attempts, err)
+	}
+}

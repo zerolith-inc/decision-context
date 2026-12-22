@@ -55,7 +55,7 @@ func builtin(c AdapterConfig, base, model, key string) Adapter {
 		c.Client = http.DefaultClient
 	}
 	root := strings.TrimRight(cmp.Or(c.BaseURL, base), "/")
-	return DefineAdapter(func(ctx context.Context, in AdapterInput) (AdapterOutput, error) {
+	return checkedAdapterFunc(func(ctx context.Context, in AdapterInput) (AdapterOutput, error) {
 		var out AdapterOutput
 		if c.APIKey == "" && !local {
 			return out, fmt.Errorf("missing %s", key)

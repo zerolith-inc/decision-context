@@ -49,6 +49,17 @@ async function sleep(signal: AbortSignal, wait: number) {
 function retryable(status: number) {
   return status === 408 || status === 429 || (status >= 500 && status < 600);
 }
+function headerGetter(value: unknown): Headers | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if (typeof (value as Headers).get === "function") return value as Headers;
+  if (record(value)) {
+    const entries = Object.entries(value).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string",
+    );
+    if (entries.length) return new Headers(entries);
+  }
+  return undefined;
+}
 export async function retryAdapter<T>(
   run: () => Promise<T>,
   options: RetryOptions,
@@ -68,7 +79,7 @@ export async function retryAdapter<T>(
       await sleep(
         signal,
         delay(
-          undefined,
+          headerGetter(error.headers),
           i,
           options,
           typeof error.retryAfterMs === "number" ? error.retryAfterMs : undefined,

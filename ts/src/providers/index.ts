@@ -1,5 +1,6 @@
 import type { Provider, ProviderConfig, ContextChunk } from "../types.js";
 import { compare, env, readBytes, sortedJSON } from "../util.js";
+import { entities } from "./entities.js";
 type Options = Partial<ProviderConfig>;
 export function defineProvider<I = unknown>(provider: Provider<I>): Provider<I> {
   return provider;
@@ -18,48 +19,6 @@ export function inlineProvider(data: ContextChunk[] | Record<string, unknown>, o
           })),
   });
 }
-const entities: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-  copy: "©",
-  reg: "®",
-  euro: "€",
-  pound: "£",
-  yen: "¥",
-  cent: "¢",
-  trade: "™",
-  bull: "•",
-  middot: "·",
-  laquo: "«",
-  raquo: "»",
-  times: "×",
-  divide: "÷",
-  plusmn: "±",
-  deg: "°",
-  sect: "§",
-  para: "¶",
-  ensp: " ",
-  emsp: " ",
-  thinsp: " ",
-  eacute: "é",
-  AMP: "&",
-  LT: "<",
-  GT: ">",
-  QUOT: '"',
-  COPY: "©",
-  REG: "®",
-  ndash: "–",
-  mdash: "—",
-  hellip: "…",
-  lsquo: "‘",
-  rsquo: "’",
-  ldquo: "“",
-  rdquo: "”",
-};
 const blocks = new Set(
   "br p div article aside nav main li ul ol section header footer pre blockquote table tr td th h1 h2 h3 h4 h5 h6 hr".split(
     " ",

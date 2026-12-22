@@ -20,7 +20,11 @@ export function defineAdapter(
 ): Adapter {
   return checkedAdapter({
     decide(input, context) {
-      return retryAdapter(() => adapter.decide(input, context), options, context?.signal);
+      return retryAdapter(
+        () => adapter.decide({ ...input, questions: structuredClone(input.questions) }, context),
+        options,
+        context?.signal,
+      );
     },
   });
 }
@@ -35,7 +39,10 @@ function checkedAdapter(adapter: Adapter): Adapter {
         ),
       );
 
-      const result = await adapter.decide({ ...input, state, questions }, context);
+      const result = await adapter.decide(
+        { ...input, state, questions: structuredClone(questions) },
+        context,
+      );
       const answers = { ...result?.answers };
       for (const [key, q] of Object.entries(questions)) {
         const a = answers[key];

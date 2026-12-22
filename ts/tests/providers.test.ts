@@ -1,6 +1,7 @@
 import { test, expect, vi, afterEach } from "vitest";
 import { mkdtemp, symlink, writeFile, rm, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { runInNewContext } from "node:vm";
 import {
   inlineProvider,
   githubProvider,
@@ -9,6 +10,7 @@ import {
   defineProvider,
   createDecisions,
   noul,
+  packState,
   type Provider,
 } from "../src/index.js";
 afterEach(() => vi.unstubAllGlobals());
@@ -221,4 +223,25 @@ test("GitHub renders repositories, discussions and changed files", async () => {
     ).toBe(expected);
     expect((await run(githubProvider(url)))[0].content).toBe(expected.split("\n\n## ")[0]);
   }
+});
+test("HTML decodes standard named entities and packer accepts cross-realm plain metadata", async () => {
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response("<p>Espa&ntilde;a: a &le; b &rarr; c &amp; d</p>", {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }),
+  );
+  expect((await run(httpProvider("https://example.invalid/entities")))[0].content).toBe(
+    "España: a ≤ b → c & d",
+  );
+
+  const crossRealmMeta = runInNewContext('JSON.parse(\'{"source":"vm"}\')') as Record<
+    string,
+    string
+  >;
+  const packed = packState([
+    { name: "inline", chunks: [{ id: "c1", content: "ok", metadata: crossRealmMeta }] },
+  ]);
+  expect(packed.state).toContain("source: vm\nok");
 });

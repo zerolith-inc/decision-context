@@ -32,23 +32,64 @@ type AdapterFunc func(context.Context, AdapterInput) (AdapterOutput, error)
 // DefineAdapter retries errors implementing StatusCode() int (408, 429, 5xx)
 // or Retryable() bool up to twice, respecting caller cancellation.
 func DefineAdapter(f AdapterFunc) Adapter { return f }
+
+type checkedAdapterFunc func(context.Context, AdapterInput) (AdapterOutput, error)
+
+func prepareAdapterInput(in AdapterInput) (AdapterInput, error) {
+	if len(in.Questions) < 1 || len(in.Questions) > 100 {
+		return AdapterInput{}, invalid("invalid_questions", "expected 1 to 100 questions")
+	}
+	qs := make(Questions, len(in.Questions))
+	for name, q := range in.Questions {
+		if _, ok := q.criteria(); !ok || name == "" {
+			return AdapterInput{}, invalid("invalid_questions", "invalid question "+name)
+		}
+		qs[name] = wire(q)
+	}
+	return AdapterInput{State: sanitize(in.State), Questions: qs, Model: in.Model}, nil
+}
+
+func cloneQuestions(qs Questions) Questions {
+	out := make(Questions, len(qs))
+	for k, v := range qs {
+		out[k] = v
+	}
+	return out
+}
+
+func (f checkedAdapterFunc) Decide(ctx context.Context, in AdapterInput) (AdapterOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return AdapterOutput{}, err
+	}
+	input, err := prepareAdapterInput(in)
+	if err != nil {
+		return AdapterOutput{}, err
+	}
+	out, err := f(ctx, input)
+	if ctx.Err() != nil {
+		return AdapterOutput{}, ctx.Err()
+	}
+	if err != nil {
+		return out, err
+	}
+	return out, verify(in.Questions, out)
+}
+
 func (f AdapterFunc) Decide(ctx context.Context, in AdapterInput) (AdapterOutput, error) {
 	if err := ctx.Err(); err != nil {
 		return AdapterOutput{}, err
 	}
-	if len(in.Questions) < 1 || len(in.Questions) > 100 {
-		return AdapterOutput{}, invalid("invalid_questions", "expected 1 to 100 questions")
+	input, err := prepareAdapterInput(in)
+	if err != nil {
+		return AdapterOutput{}, err
 	}
-	qs := Questions{}
-	for name, q := range in.Questions {
-		if _, ok := q.criteria(); !ok || name == "" {
-			return AdapterOutput{}, invalid("invalid_questions", "invalid question "+name)
-		}
-		qs[name] = wire(q)
-	}
-	input := AdapterInput{sanitize(in.State), qs, in.Model}
 	for attempt := 0; ; attempt++ {
-		out, err := f(ctx, input)
+		callInput := AdapterInput{
+			State:     input.State,
+			Questions: cloneQuestions(input.Questions),
+			Model:     input.Model,
+		}
+		out, err := f(ctx, callInput)
 		if ctx.Err() != nil {
 			return AdapterOutput{}, ctx.Err()
 		}

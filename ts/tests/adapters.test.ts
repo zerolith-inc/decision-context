@@ -276,3 +276,39 @@ test.each([
     else await expect(output).rejects.toMatchObject({ name: "AdapterProtocolError" });
   }
 });
+test("custom adapter honors Retry-After header on thrown Response and rejects mutated questions", async () => {
+  vi.useFakeTimers();
+  try {
+    let calls = 0;
+    const retrying = defineAdapter(
+      {
+        async decide() {
+          calls++;
+          if (calls === 1) {
+            throw new Response(null, { status: 429, headers: { "Retry-After": "2" } });
+          }
+          return { model: "m", calibrated: true, answers: { q: { type: "noul", noul: 0.9 } } };
+        },
+      },
+      { backoffInitialMs: 10, backoffJitter: 0 },
+    );
+    const pending = retrying.decide({ state: "", questions: { q: noul("ok?") } });
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(600);
+    expect((await pending).answers.q).toEqual({ type: "noul", noul: 0.9 });
+    expect(calls).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
+
+  const mutating = defineAdapter({
+    async decide({ questions: qs }) {
+      delete qs.q;
+      return { model: "m", calibrated: true, answers: {} };
+    },
+  });
+  await expect(mutating.decide({ state: "", questions: { q: noul("ok?") } })).rejects.toMatchObject(
+    { name: "AdapterProtocolError" },
+  );
+});

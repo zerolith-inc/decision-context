@@ -4,6 +4,11 @@ export type Source = { name: string; priority?: number; chunks: ContextChunk[] }
 const header = (s: string) => s.replace(/\r\n?|\n/g, " ");
 const suffix = "\n...[truncated]";
 export const int32 = (n: number) => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647;
+function plainObject(v: unknown): v is Record<string, unknown> {
+  if (!record(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
 export function validChunk(c: ContextChunk) {
   return (
     typeof c?.id === "string" &&
@@ -11,10 +16,7 @@ export function validChunk(c: ContextChunk) {
     typeof c.content === "string" &&
     (c.priority == null || int32(c.priority)) &&
     (c.metadata === undefined ||
-      (record(c.metadata) &&
-        (Object.getPrototypeOf(c.metadata) === Object.prototype ||
-          Object.getPrototypeOf(c.metadata) === null) &&
-        Object.values(c.metadata).every((v) => typeof v === "string")))
+      (plainObject(c.metadata) && Object.values(c.metadata).every((v) => typeof v === "string")))
   );
 }
 export function packState(sources: Source[], maxChars = 24000) {
