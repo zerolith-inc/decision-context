@@ -6,7 +6,7 @@ mod system_one;
 mod transport;
 
 pub use cloudflare::{CloudflareAdapter, CloudflareConfig};
-pub use define::define_adapter;
+pub use define::{define_adapter, define_adapter_with_config};
 pub use system_one::{
     OpenRouterAdapter, OrcaRouterAdapter, SystemOneAdapter, TypeSafeAdapter, VercelAdapter,
 };
@@ -90,7 +90,7 @@ pub(crate) fn require_api_key_if_default(
             .as_deref()
             .is_none_or(|k| k.trim().is_empty())
     {
-        return Err(Error::Invalid("missing_api_key"));
+        return Err(Error::Config("missing_api_key"));
     }
     Ok(())
 }

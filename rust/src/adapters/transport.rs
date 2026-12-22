@@ -1,8 +1,12 @@
 use crate::{
     AdapterConfig, Error,
-    adapters::retry::{backoff_builder, parse_retry_after},
+    adapters::retry::{adjust_delay, backoff_builder, parse_retry_after},
 };
 use backon::Retryable;
+use reqwest::{
+    Url,
+    header::{AUTHORIZATION, HeaderValue},
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -15,19 +19,23 @@ pub(crate) async fn post_json(
     body: &Value,
     default_timeout_ms: u64,
 ) -> Result<(u16, Value), Error> {
+    let parsed_url = Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .ok_or(Error::Config("invalid_base_url"))?;
     let timeout = Duration::from_millis(config.timeout_ms.unwrap_or(default_timeout_ms));
     let backoff = backoff_builder(config);
-    (|| async { post_json_once(client, config, url, body, timeout).await })
+    (|| async { post_json_once(client, config, parsed_url.clone(), body, timeout).await })
         .retry(backoff)
         .when(Error::is_retryable)
-        .adjust(|err, dur| dur.map(|d| err.retry_after().unwrap_or(d)))
+        .adjust(|err, dur| adjust_delay(config, err, dur))
         .await
 }
 
 async fn post_json_once(
     client: &reqwest::Client,
     config: &AdapterConfig,
-    url: &str,
+    url: Url,
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value), Error> {
@@ -35,11 +43,14 @@ async fn post_json_once(
     if let Some(key) = &config.api_key
         && !key.trim().is_empty()
     {
-        req = req.bearer_auth(key);
+        let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| Error::Config("invalid_header"))?;
+        auth.set_sensitive(true);
+        req = req.header(AUTHORIZATION, auth);
     }
     let resp = req.send().await.map_err(|err| {
         if err.is_builder() {
-            Error::Invalid("invalid_base_url")
+            Error::Config("invalid_header")
         } else {
             err.into()
         }

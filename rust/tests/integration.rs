@@ -109,6 +109,7 @@ async fn gateways_and_custom_client() {
         Arc::new(SystemOneAdapter::new(AdapterConfig {
             base_url: Some(url),
             api_key: None,
+            model: Some("test-model".into()),
             client: Some(shared_client),
             ..Default::default()
         })),
@@ -162,7 +163,7 @@ async fn cloudflare_escaping_and_errors() {
     });
     assert!(matches!(
         missing.decide(input(request().questions)).await,
-        Err(Error::Invalid("missing_account_id"))
+        Err(Error::Config("missing_account_id"))
     ));
 
     let adapter = CloudflareAdapter::new(CloudflareConfig {
@@ -233,6 +234,7 @@ async fn upstream_error_bodies_and_utf8_truncation() {
         .await;
         let adapter = SystemOneAdapter::new(AdapterConfig {
             base_url: Some(url),
+            model: Some("test-model".into()),
             max_retries: 0,
             ..Default::default()
         });
@@ -252,6 +254,7 @@ async fn upstream_error_bodies_and_utf8_truncation() {
     .await;
     let adapter = SystemOneAdapter::new(AdapterConfig {
         base_url: Some(url),
+        model: Some("test-model".into()),
         max_retries: 0,
         ..Default::default()
     });
@@ -288,6 +291,7 @@ async fn retry_after_does_not_exceed_max_retries() {
     .await;
     let adapter = SystemOneAdapter::new(AdapterConfig {
         base_url: Some(url),
+        model: Some("test-model".into()),
         max_retries: 2,
         backoff_initial_ms: 1000,
         ..Default::default()
@@ -309,17 +313,23 @@ async fn missing_api_key_only_for_default_endpoint() {
     let ts = TypeSafeAdapter::new(AdapterConfig::default());
     assert!(matches!(
         ts.decide(input(request().questions)).await,
-        Err(Error::Invalid("missing_api_key"))
+        Err(Error::Config("missing_api_key"))
     ));
-    let explicit_default = TypeSafeAdapter::new(AdapterConfig {
-        base_url: Some("https://api.typesafe.ai/".into()),
-        api_key: Some(String::new()),
-        ..Default::default()
-    });
-    assert!(matches!(
-        explicit_default.decide(input(request().questions)).await,
-        Err(Error::Invalid("missing_api_key"))
-    ));
+    for base in [
+        "https://api.typesafe.ai/",
+        "https://api.typesafe.ai/v1/systemone",
+        "https://api.typesafe.ai/v1/systemone/",
+    ] {
+        let explicit_default = TypeSafeAdapter::new(AdapterConfig {
+            base_url: Some(base.into()),
+            api_key: Some(String::new()),
+            ..Default::default()
+        });
+        assert!(matches!(
+            explicit_default.decide(input(request().questions)).await,
+            Err(Error::Config("missing_api_key"))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -790,6 +800,7 @@ async fn usage_normalization_variants() {
         .await;
         let adapter = SystemOneAdapter::new(AdapterConfig {
             base_url: Some(url),
+            model: Some("test-model".into()),
             ..Default::default()
         });
         let out = adapter.decide(input(request().questions)).await.unwrap();
@@ -816,6 +827,7 @@ async fn normalize_labels_numeric_scores_and_invalid_choices() {
     .await;
     let adapter = SystemOneAdapter::new(AdapterConfig {
         base_url: Some(url),
+        model: Some("test-model".into()),
         ..Default::default()
     });
     let questions: Questions = [
@@ -850,6 +862,7 @@ async fn normalize_labels_numeric_scores_and_invalid_choices() {
         .await;
         let bad_adapter = SystemOneAdapter::new(AdapterConfig {
             base_url: Some(bad_url),
+            model: Some("test-model".into()),
             ..Default::default()
         });
         assert!(matches!(
@@ -859,4 +872,178 @@ async fn normalize_labels_numeric_scores_and_invalid_choices() {
             Err(Error::Protocol)
         ));
     }
+}
+
+#[tokio::test]
+async fn system_one_requires_model_and_emits_it_on_wire() {
+    let seen = Arc::new(Mutex::new(None));
+    let log = seen.clone();
+    let url = serve(Router::new().fallback(move |Json(v): Json<Value>| {
+        let log = log.clone();
+        async move {
+            *log.lock().unwrap() = Some(v);
+            Json(json!({ "answers": { "q": { "noul": 0.9 } } }))
+        }
+    }))
+    .await;
+
+    let missing_model = SystemOneAdapter::new(AdapterConfig {
+        base_url: Some(url.clone()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        missing_model.decide(input(request().questions)).await,
+        Err(Error::Config("missing_model"))
+    ));
+    assert!(seen.lock().unwrap().is_none());
+
+    let mut req_input = input(request().questions);
+    req_input.model = Some("req-model".into());
+    let out = missing_model.decide(req_input).await.unwrap();
+    assert_eq!(out.model, "req-model");
+    assert_eq!(
+        seen.lock().unwrap().as_ref().unwrap()["model"],
+        json!("req-model")
+    );
+
+    let blank_model = SystemOneAdapter::new(AdapterConfig {
+        base_url: Some(url),
+        model: Some("   ".into()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        blank_model.decide(input(request().questions)).await,
+        Err(Error::Config("missing_model"))
+    ));
+}
+
+#[tokio::test]
+async fn define_adapter_with_config_honors_retries_and_backoff() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let adapter = define_adapter_with_config(
+        AdapterConfig {
+            max_retries: 2,
+            backoff_initial_ms: 15,
+            backoff_max_ms: 20,
+            backoff_jitter: 0.0,
+            ..Default::default()
+        },
+        move |_| {
+            count.fetch_add(1, SeqCst);
+            async move { Err(Error::Transport) }
+        },
+    );
+    let started = tokio::time::Instant::now();
+    let err = adapter
+        .decide(input(request().questions))
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(matches!(err, Error::Transport));
+    assert_eq!(hits.load(SeqCst), 3);
+    // Exact zero-jitter delays: 15ms + 20ms = 35ms (capped at backoff_max_ms=20ms).
+    assert!(elapsed >= Duration::from_millis(30), "elapsed: {elapsed:?}");
+
+    let no_retry_hits = Arc::new(AtomicUsize::new(0));
+    let c2 = no_retry_hits.clone();
+    let no_retry = define_adapter_with_config(
+        AdapterConfig {
+            max_retries: 0,
+            ..Default::default()
+        },
+        move |_| {
+            c2.fetch_add(1, SeqCst);
+            async move {
+                Err(Error::Upstream {
+                    status: 429,
+                    message: String::new(),
+                    retry_after: Some(Duration::from_millis(5)),
+                })
+            }
+        },
+    );
+    let _ = no_retry.decide(input(request().questions)).await;
+    assert_eq!(no_retry_hits.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn invalid_header_and_bad_url_return_config_errors() {
+    let url = serve(Router::new().fallback(|| async { Json(json!({})) })).await;
+    let bad_key = SystemOneAdapter::new(AdapterConfig {
+        base_url: Some(url),
+        api_key: Some("sk-abc\r\nX-Injected: 1".into()),
+        model: Some("test-model".into()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        bad_key.decide(input(request().questions)).await,
+        Err(Error::Config("invalid_header"))
+    ));
+
+    let bad_url = SystemOneAdapter::new(AdapterConfig {
+        base_url: Some("not-a-url".into()),
+        api_key: Some("sk-ok".into()),
+        model: Some("test-model".into()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        bad_url.decide(input(request().questions)).await,
+        Err(Error::Config("invalid_base_url"))
+    ));
+}
+
+#[cfg(feature = "axum")]
+#[tokio::test]
+async fn handler_maps_config_to_502_and_redacts_upstream_body() {
+    use axum::{body::Body, http::Request as HttpRequest};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    for (err_kind, expected_contains) in [
+        ("invalid_header", "invalid_header"),
+        ("upstream_secret", "HTTP 401"),
+    ] {
+        let mut e = engine();
+        e.adapter = define_adapter(move |_| async move {
+            Err(if err_kind == "invalid_header" {
+                Error::Config("invalid_header")
+            } else {
+                Error::Upstream {
+                    status: 401,
+                    message: "leaked sk-super-secret-token".into(),
+                    retry_after: None,
+                }
+            })
+        });
+        let res = e
+            .router()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/decisions")
+                    .body(Body::from(json!(request()).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        let v: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(v["error"]["code"], "upstream_error");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(expected_contains), "unexpected msg: {msg}");
+        assert!(!msg.contains("sk-super-secret-token"), "leaked body: {msg}");
+    }
+
+    // Direct SDK call still preserves full upstream message.
+    let direct = define_adapter(|_| async {
+        Err(Error::Upstream {
+            status: 401,
+            message: "leaked sk-super-secret-token".into(),
+            retry_after: None,
+        })
+    });
+    let err = direct.decide(input(request().questions)).await.unwrap_err();
+    assert!(err.to_string().contains("sk-super-secret-token"));
 }

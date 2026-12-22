@@ -59,31 +59,42 @@ impl ModelAdapter for SystemOneAdapter {
     fn decide(&self, input: ModelInput) -> Task<'_, ModelOutput> {
         Box::pin(async move {
             let input = prepare_input(input)?;
-            let base = self
+            let raw_base = self
                 .config
                 .base_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or(Error::Invalid("missing_base_url"))?
+                .ok_or(Error::Config("missing_base_url"))?
+                .trim_end_matches('/');
+            let base = raw_base
+                .strip_suffix("/v1/systemone")
+                .unwrap_or(raw_base)
                 .trim_end_matches('/');
             require_api_key_if_default(&self.config, base, self.default_base)?;
-            let url = if base.ends_with("/v1/systemone") {
-                base.to_owned()
-            } else {
-                format!("{base}/v1/systemone")
-            };
-            let model = input.model.clone().or_else(|| self.config.model.clone());
-            let mut body = json!({
+            let url = format!("{base}/v1/systemone");
+            let model = input
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    self.config
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .ok_or(Error::Config("missing_model"))?
+                .to_owned();
+            let body = json!({
+                "model": model,
                 "state": input.state,
                 "questions": input.questions,
             });
-            if let Some(m) = &model {
-                body["model"] = json!(m);
-            }
             let (_, value) =
                 post_json(&self.client, &self.config, &url, &body, DEFAULT_TIMEOUT_MS).await?;
-            normalize_response(&value, &input, model.as_deref().unwrap_or(""), true)
+            normalize_response(&value, &input, &model, true)
         })
     }
 }

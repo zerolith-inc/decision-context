@@ -62,14 +62,28 @@ pub fn router(engine: Arc<DecisionEngine>) -> Router {
                     match engine.decide(req).await {
                         Ok(decision) => Json(decision).into_response(),
                         Err(err) => {
-                            let (status, code) = match err {
-                                Error::Invalid(_) => {
-                                    (StatusCode::UNPROCESSABLE_ENTITY, "validation_error")
+                            let (status, code, message) = match &err {
+                                Error::Invalid(_) => (
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    "validation_error",
+                                    err.to_string(),
+                                ),
+                                Error::Timeout => {
+                                    (StatusCode::GATEWAY_TIMEOUT, "timeout", err.to_string())
                                 }
-                                Error::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
-                                _ => (StatusCode::BAD_GATEWAY, "upstream_error"),
+                                Error::Upstream { status, .. } => (
+                                    StatusCode::BAD_GATEWAY,
+                                    "upstream_error",
+                                    format!("upstream model request failed (HTTP {status})"),
+                                ),
+                                Error::Config(cfg) => (
+                                    StatusCode::BAD_GATEWAY,
+                                    "upstream_error",
+                                    format!("adapter configuration error: {cfg}"),
+                                ),
+                                _ => (StatusCode::BAD_GATEWAY, "upstream_error", err.to_string()),
                             };
-                            error_response(status, code, &err.to_string())
+                            error_response(status, code, &message)
                         }
                     }
                 }

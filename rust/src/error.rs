@@ -4,6 +4,8 @@ use std::time::Duration;
 pub enum Error {
     #[error("{0}")]
     Invalid(&'static str),
+    #[error("{0}")]
+    Config(&'static str),
     #[error("invalid model response")]
     Protocol,
     #[error("operation timed out")]
@@ -34,7 +36,7 @@ fn format_upstream(status: u16, message: &str) -> String {
 impl Error {
     pub fn code(&self) -> &str {
         match self {
-            Self::Invalid(s) => s,
+            Self::Invalid(s) | Self::Config(s) => s,
             Self::Timeout => "timeout",
             Self::Required(_) => "required_provider_failed",
             Self::Protocol => "adapter_protocol_error",

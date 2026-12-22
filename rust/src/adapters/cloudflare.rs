@@ -56,7 +56,7 @@ impl ModelAdapter for CloudflareAdapter {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or(Error::Invalid("missing_account_id"))?;
+                .ok_or(Error::Config("missing_account_id"))?;
             let base = self
                 .config
                 .adapter
@@ -99,11 +99,11 @@ impl ModelAdapter for CloudflareAdapter {
 }
 
 fn build_url(base: &str, account_id: &str, model: &str) -> Result<String, Error> {
-    let mut url = reqwest::Url::parse(base).map_err(|_| Error::Invalid("invalid_base_url"))?;
+    let mut url = reqwest::Url::parse(base).map_err(|_| Error::Config("invalid_base_url"))?;
     {
         let mut segments = url
             .path_segments_mut()
-            .map_err(|_| Error::Invalid("invalid_base_url"))?;
+            .map_err(|_| Error::Config("invalid_base_url"))?;
         segments.pop_if_empty();
         segments.push("accounts");
         segments.push(account_id);
