@@ -1,0 +1,175 @@
+import type { Adapter, Question, Questions, RawAnswer } from "../types.js";
+import { wireQuestions } from "../replay.js";
+import { env, record } from "../util.js";
+import { post, type RetryOptions } from "./transport.js";
+import { completion, parseCompletion } from "./compat.js";
+export interface AdapterOptions extends RetryOptions {
+  apiKey?: string;
+  baseUrl?: string;
+  accountId?: string;
+  model?: string;
+  responseFormat?: "json_schema" | "json_object";
+}
+export function defineAdapter(adapter: Adapter): Adapter {
+  return adapter;
+}
+function protocol(): never {
+  throw Error("adapter protocol error");
+}
+function clamp(n: unknown) {
+  if (typeof n !== "number" || !Number.isFinite(n)) protocol();
+  return Math.max(0, Math.min(1, n));
+}
+export function checkAnswers(questions: Questions, answers: Record<string, RawAnswer>) {
+  for (const [name, q] of Object.entries(questions)) {
+    if (!answers || !Object.hasOwn(answers, name)) protocol();
+    const a = answers[name];
+    if (a?.type === "refusal") continue;
+    if (a?.type !== q.type) protocol();
+    if (a.type === "noul") {
+      if (clamp(a.noul) !== a.noul) protocol();
+      continue;
+    }
+    if (clamp(a.confidence) !== a.confidence || !record(a.probabilities)) protocol();
+    if (
+      a.type === "choice" &&
+      (typeof a.choice !== "string" || !Object.hasOwn(q.criteria!, a.choice))
+    )
+      protocol();
+    if (a.type === "score" && !Number.isFinite(a.score)) protocol();
+    const keys =
+      q.type === "score" ? q.criteria.map((_, i) => String(i)) : Object.keys(q.criteria!);
+    for (const k of keys) if (clamp(a.probabilities[k]) !== a.probabilities[k]) protocol();
+  }
+}
+function normalize(q: Question, a: any): RawAnswer {
+  if (!record(a)) protocol();
+  if (a.type === "refusal" || a.refusal === true || (typeof a.refusal === "string" && a.refusal)) {
+    const reason = a.reason ?? a.refusal;
+    return typeof reason === "string" ? { type: "refusal", reason } : { type: "refusal" };
+  }
+  if (q.type === "noul") return { type: "noul", noul: clamp(a.noul) };
+  const values = a.probabilities ?? a.scores;
+  if (!record(values)) protocol();
+  const probabilities: Record<string, number> = Object.create(null);
+  if (q.type === "score") {
+    const indexed = q.criteria.every((_, i) => Object.hasOwn(values, i));
+    q.criteria.forEach((label, i) => {
+      probabilities[i] = clamp(values[indexed ? i : label]);
+    });
+  } else for (const key of Object.keys(q.criteria)) probabilities[key] = clamp(values[key]);
+  const confidence = clamp(a.confidence ?? Math.max(...Object.values(probabilities)));
+  if (q.type === "choice" && typeof a.choice === "string")
+    return { type: "choice", choice: a.choice, probabilities, confidence };
+  if (q.type === "score" && typeof a.score === "number")
+    return { type: "score", score: a.score, probabilities, confidence };
+  return protocol();
+}
+function clean(s: string) {
+  return s
+    .replace(/[\uD800-\uDFFF]/gu, "\uFFFD")
+    .replace(/[\p{Cc}\uFDD0-\uFDEF\uFFFE\uFFFF]/gu, (ch) => ("\n\r\t".includes(ch) ? ch : " "));
+}
+function builtin(
+  base: string,
+  defaultModel: string,
+  key: string | undefined,
+  opts: AdapterOptions,
+  kind: "cloudflare" | "compat" | "system" = "system",
+): Adapter {
+  const compat = kind === "compat",
+    cf = kind === "cloudflare";
+  return defineAdapter({
+    async decide(input, { signal } = {}) {
+      const model = input.model ?? opts.model ?? defaultModel;
+      const account = opts.accountId ?? env("CLOUDFLARE_ACCOUNT_ID");
+      if (cf && !account) throw Error("missing accountId");
+      const suffix = cf
+        ? "/accounts/" + encodeURIComponent(account!) + "/ai/run/" + model
+        : compat
+          ? "/chat/completions"
+          : "/v1/systemone";
+      const root = (opts.baseUrl ?? base).replace(/\/+$/, "");
+      const url = root.endsWith(suffix) ? root : root + suffix;
+      const state = clean(input.state);
+      const questions: Questions = JSON.parse(
+        JSON.stringify(wireQuestions(input.questions), (_, v) =>
+          typeof v === "string" ? clean(v) : v,
+        ),
+      );
+      const payload = compat
+        ? completion(model, state, questions, opts.responseFormat === "json_object")
+        : cf
+          ? { state, questions }
+          : { model, state, questions };
+      let data = await post(
+        url,
+        opts.apiKey ?? key,
+        payload,
+        { ...opts, timeoutMs: opts.timeoutMs ?? (compat ? 30000 : 10000) },
+        signal,
+      );
+      if (cf && data.success === false) protocol();
+      if (cf && data.result) data = data.result;
+      const raw = compat ? parseCompletion(data, questions) : data.answers;
+      const answers = Object.fromEntries(
+        Object.entries(questions).map(([k, q]) => [k, normalize(q, raw?.[k])]),
+      );
+      checkAnswers(questions, answers);
+      const usage = data.usage;
+      return {
+        model: data.model ?? model,
+        calibrated: !compat,
+        answers,
+        ...(usage
+          ? {
+              usage: {
+                inputTokens: usage.input_tokens ?? usage.prompt_tokens ?? usage.inputTokens,
+                outputTokens: usage.output_tokens ?? usage.completion_tokens ?? usage.outputTokens,
+              },
+            }
+          : {}),
+      };
+    },
+  });
+}
+export function typesafeAdapter(o: AdapterOptions = {}) {
+  return builtin(
+    env("TYPESAFE_BASE_URL") ?? "https://api.typesafe.ai",
+    env("TYPESAFE_DEFAULT_MODEL") ?? "jev-latest",
+    env("TYPESAFE_API_KEY"),
+    o,
+  );
+}
+export function cloudflareAdapter(o: AdapterOptions = {}) {
+  return builtin(
+    "https://api.cloudflare.com/client/v4",
+    "@cf/typesafe/jev",
+    env("CLOUDFLARE_API_TOKEN"),
+    o,
+    "cloudflare",
+  );
+}
+export function vercelAdapter(o: AdapterOptions = {}) {
+  return builtin(
+    "https://ai-gateway.vercel.sh/typesafe",
+    "jev-latest",
+    env("AI_GATEWAY_API_KEY") ?? env("VERCEL_AI_GATEWAY_API_KEY"),
+    o,
+  );
+}
+export function openrouterAdapter(o: AdapterOptions = {}) {
+  return builtin("https://openrouter.ai/api", "typesafe/jev-latest", env("OPENROUTER_API_KEY"), o);
+}
+export function orcarouterAdapter(o: AdapterOptions = {}) {
+  return builtin("https://api.orcarouter.ai", "typesafe/jev-latest", env("ORCAROUTER_API_KEY"), o);
+}
+export function openaiCompatAdapter(o: AdapterOptions = {}) {
+  return builtin(
+    env("OPENAI_BASE_URL") ?? "https://api.openai.com/v1",
+    "gpt-4o-mini",
+    env("OPENAI_API_KEY"),
+    o,
+    "compat",
+  );
+}
