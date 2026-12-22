@@ -228,12 +228,12 @@ test("HTML decodes standard named entities and packer accepts cross-realm plain 
   vi.stubGlobal(
     "fetch",
     async () =>
-      new Response("<p>Espa&ntilde;a: a &le; b &rarr; c &amp; d</p>", {
+      new Response("<p>Espa&ntilde;a: a &le; b &rarr; c &amp; d</p><p>&NotEqualTilde;</p>", {
         headers: { "content-type": "text/html; charset=utf-8" },
       }),
   );
   expect((await run(httpProvider("https://example.invalid/entities")))[0].content).toBe(
-    "España: a ≤ b → c & d",
+    "España: a ≤ b → c & d\n\u2242\u0338",
   );
 
   const crossRealmMeta = runInNewContext('JSON.parse(\'{"source":"vm"}\')') as Record<
