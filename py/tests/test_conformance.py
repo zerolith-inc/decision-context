@@ -119,3 +119,24 @@ async def test_escalation(c: Case) -> None:
         assert traces[0]["inputHash"] == dc.compute_input_hash(
             calls[-1]["state"], c["questions"]
         )
+
+
+async def test_final_thresholds() -> None:
+    @dc.define_adapter
+    async def model(_: Case) -> Case:
+        return {"model": "m", "calibrated": True, "answers": {"q": {"noul": 0.9}}}
+
+    engine = dc.create_decisions(model, thresholds={"accept": 0.8, "reject": 0.2})
+    batch = {"q": dc.noul("ok", thresholds={"accept": 0.9})}
+    result = await engine.decide(batch, thresholds={"reject": 0.85})
+    assert result["answers"]["q"]["thresholds"] == {"accept": 0.9, "reject": 0.85}
+    with pytest.raises(ValueError, match="invalid_thresholds"):
+        await engine.decide(
+            {**batch, "other": dc.noul("ok")}, thresholds={"reject": 0.85}
+        )
+
+
+def test_hash_surrogates() -> None:
+    assert dc.compute_input_hash(
+        "\ud800", {"q": dc.noul("\udfff")}
+    ) == dc.compute_input_hash("�", {"q": dc.noul("�")})

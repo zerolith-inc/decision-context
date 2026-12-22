@@ -75,3 +75,49 @@ async def test_batch_limits_and_opt_in_trace() -> None:
     assert not traces
     await engine.decide(questions, chunks=[{"id": "x", "content": "sample"}])
     assert traces[0]["state"] == "### [request] x\nsample"
+
+
+async def test_invalid_inputs_before_model() -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("model invoked")
+
+    app = dc.create_decisions(model).to_asgi()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://test"
+    ) as client:
+        url = "/v1/decisions"
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            r = await client.post(
+                url,
+                content='{"questions":{"q":{"type":"noul","instructions":"ok"}},"input":'
+                + constant
+                + "}",
+            )
+            assert (r.status_code, r.json()["error"]["code"]) == (400, "invalid_json")
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        {"id": "x"},
+        {"content": "x"},
+        {"id": None, "content": "x"},
+        {"id": "x", "content": None},
+        {"id": "x", "content": "", "metadata": None},
+        {"id": "x", "content": "", "metadata": {"a": 1}},
+    ],
+)
+async def test_invalid_chunks(chunk: dict[str, Any]) -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("model invoked")
+
+    app = dc.create_decisions(model).to_asgi()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://test"
+    ) as client:
+        r = await client.post(
+            "/v1/decisions", json={"questions": {"q": dc.noul("ok")}, "chunks": [chunk]}
+        )
+        assert (r.status_code, r.json()["error"]["code"]) == (422, "validation_error")

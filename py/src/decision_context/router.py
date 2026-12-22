@@ -14,8 +14,8 @@ def resolve(*layers: Thresholds | None) -> Thresholds:
                 if type(v) not in (float, int) or not 0 <= v <= 1:
                     raise ValueError("invalid_thresholds")
                 result[key] = v
-        if result["reject"] > result["accept"]:
-            raise ValueError("invalid_thresholds")
+    if result["reject"] > result["accept"]:
+        raise ValueError("invalid_thresholds")
     return result
 
 

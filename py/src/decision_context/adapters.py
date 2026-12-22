@@ -12,11 +12,11 @@ from typing import Any
 import httpx
 
 from .providers import session
-from .types import Obj, Questions, RawAnswer, canonical
+from .types import Obj, Questions, RawAnswer, canonical, replace_surrogates, validate
 
 
 def sanitize(s: str) -> str:
-    s = re.sub(r"[\ud800-\udfff]", "�", s)
+    s = replace_surrogates(s)
     return re.sub(
         r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufdd0-\ufdef\ufffe\uffff]", " ", s
     )
@@ -40,14 +40,17 @@ def normalize(a: Obj, q: Obj) -> RawAnswer:
         raise ValueError("unexpected_answer_type")
     if kind == "noul":
         return {"type": "noul", "noul": probability(a["noul"])}
-    scores = a.get("probabilities") or a["scores"]
+    scores = a.get("probabilities", a.get("scores"))
+    if not isinstance(scores, dict) or not scores:
+        raise ValueError("invalid_probabilities")
     criteria = q["criteria"]
-    keys = (
-        list(criteria) if kind == "choice" else [str(i) for i in range(len(criteria))]
-    )
-    if kind == "score" and set(scores) != set(keys):
-        scores = {str(i): scores[label] for i, label in enumerate(criteria)}
-    probs = {k: probability(scores[k]) for k in keys}
+    if kind == "choice":
+        if scores.keys() != criteria.keys():
+            raise ValueError("invalid_choice_probabilities")
+    elif not scores.keys() <= {str(i) for i in range(len(criteria))}:
+        labels = {label: str(i) for i, label in enumerate(criteria)}
+        scores = {labels[key]: value for key, value in scores.items()}
+    probs = {k: probability(v) for k, v in scores.items()}
     confidence = (
         probability(a["confidence"])
         if a.get("confidence") is not None
@@ -73,6 +76,19 @@ def normalize(a: Obj, q: Obj) -> RawAnswer:
     }
 
 
+class AdapterError(RuntimeError):
+    def __init__(
+        self,
+        message: str = "adapter_error",
+        *,
+        status_code: int,
+        retry_after_ms: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_ms = retry_after_ms
+
+
 class Adapter:
     def __init__(self, fn: Callable[[Obj], Awaitable[Obj]]) -> None:
         self.fn = fn
@@ -80,6 +96,7 @@ class Adapter:
     async def decide(
         self, state: str, questions: Questions, model: str | None = None
     ) -> Obj:
+        validate(questions)
         wire = canonical(questions)
         for q in wire.values():
             if q["instructions"]:
@@ -108,8 +125,55 @@ class Adapter:
             raise RuntimeError("adapter_protocol_error") from e
 
 
-def define_adapter(fn: Callable[[Obj], Awaitable[Obj]]) -> Adapter:
-    return Adapter(fn)
+def define_adapter(
+    fn: Callable[[Obj], Awaitable[Obj]],
+    *,
+    max_retries: int = 2,
+    backoff_initial_ms: int = 500,
+    backoff_max_ms: int = 5000,
+    backoff_jitter: float = 0.25,
+    max_retry_after_ms: int = 60000,
+) -> Adapter:
+    if type(max_retries) is not int or max_retries < 0:
+        raise ValueError("invalid_adapter_config")
+
+    async def invoke(req: Obj) -> Obj:
+        attempt = 0
+        while True:
+            try:
+                return await fn(req)
+            except (
+                AdapterError,
+                httpx.HTTPStatusError,
+                TimeoutError,
+                httpx.TransportError,
+            ) as exc:
+                if attempt >= max_retries:
+                    raise
+                headers = httpx.Headers()
+                if isinstance(exc, (AdapterError, httpx.HTTPStatusError)):
+                    if isinstance(exc, httpx.HTTPStatusError):
+                        status = exc.response.status_code
+                        headers = exc.response.headers
+                    else:
+                        status = exc.status_code
+                        if exc.retry_after_ms is not None:
+                            headers["retry-after-ms"] = str(exc.retry_after_ms)
+                    if status not in (408, 429) and not 500 <= status <= 599:
+                        raise
+            await asyncio.sleep(
+                delay(
+                    headers,
+                    attempt,
+                    backoff_initial_ms,
+                    backoff_max_ms,
+                    backoff_jitter,
+                    max_retry_after_ms,
+                )
+            )
+            attempt += 1
+
+    return Adapter(invoke)
 
 
 def delay(
@@ -236,7 +300,7 @@ def _adapter(
         raise ValueError("missing_api_key")
     if cloud and not account_id:
         raise ValueError("missing_account_id")
-    if max_retries < 0 or response_format not in ("json_schema", "json_object"):
+    if response_format not in ("json_schema", "json_object"):
         raise ValueError("invalid_adapter_config")
     root = (base_url or base).rstrip("/")
     seconds = (
@@ -244,7 +308,6 @@ def _adapter(
     ) / 1000
     headers = {"Authorization": f"Bearer {key}"} if key else {}
 
-    @define_adapter
     async def decide(req: Obj) -> Obj:
         chosen = req["model"] or model or default
         path = "/chat/completions" if compat else "/v1/systemone"
@@ -257,33 +320,9 @@ def _adapter(
         if cloud:
             payload.pop("model")
         async with session(client, transport) as http:
-            for attempt in range(max_retries + 1):
-                retry = httpx.Headers()
-                try:
-                    async with asyncio.timeout(seconds):
-                        r = await http.post(
-                            url, json=payload, headers=headers, timeout=seconds
-                        )
-                    if (
-                        r.status_code not in (408, 429)
-                        and not 500 <= r.status_code <= 599
-                    ) or attempt == max_retries:
-                        r.raise_for_status()
-                        break
-                    retry = r.headers
-                except (TimeoutError, httpx.TransportError):
-                    if attempt == max_retries:
-                        raise
-                await asyncio.sleep(
-                    delay(
-                        retry,
-                        attempt,
-                        backoff_initial_ms,
-                        backoff_max_ms,
-                        backoff_jitter,
-                        max_retry_after_ms,
-                    )
-                )
+            async with asyncio.timeout(seconds):
+                r = await http.post(url, json=payload, headers=headers, timeout=seconds)
+            r.raise_for_status()
         data = r.json()
         if cloud and "success" in data:
             if not data["success"]:
@@ -323,7 +362,14 @@ def _adapter(
             }
         return result
 
-    return decide
+    return define_adapter(
+        decide,
+        max_retries=max_retries,
+        backoff_initial_ms=backoff_initial_ms,
+        backoff_max_ms=backoff_max_ms,
+        backoff_jitter=backoff_jitter,
+        max_retry_after_ms=max_retry_after_ms,
+    )
 
 
 def typesafe_adapter(**kw: Any) -> Adapter:

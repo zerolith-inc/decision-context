@@ -10,6 +10,7 @@ from .types import (
     ReplayReport,
     Thresholds,
     canonical,
+    replace_surrogates,
 )
 
 
@@ -20,7 +21,7 @@ def compute_input_hash(state: str, questions: Questions) -> str:
         separators=(",", ":"),
         ensure_ascii=False,
     )
-    return hashlib.sha256(data.encode()).hexdigest()
+    return hashlib.sha256(replace_surrogates(data).encode()).hexdigest()
 
 
 def distribution() -> Distribution:

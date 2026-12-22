@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, NotRequired, TypedDict
 
@@ -216,6 +217,10 @@ def score(
     thresholds: Thresholds | None = None,
 ) -> Obj:
     return _question("score", instructions, criteria, thresholds)
+
+
+def replace_surrogates(text: str) -> str:
+    return re.sub(r"[\ud800-\udfff]", "�", text)
 
 
 def canonical(questions: Questions) -> Questions:

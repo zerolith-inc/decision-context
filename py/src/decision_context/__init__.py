@@ -1,5 +1,6 @@
 from .adapters import (
     Adapter,
+    AdapterError,
     cloudflare_adapter,
     define_adapter,
     openai_compat_adapter,
@@ -37,6 +38,7 @@ from .types import (
 
 __all__ = [
     "Adapter",
+    "AdapterError",
     "ContextChunk",
     "DecisionEngine",
     "DecisionTrace",

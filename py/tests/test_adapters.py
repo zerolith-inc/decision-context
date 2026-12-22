@@ -153,3 +153,142 @@ async def test_cancel_backoff() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        {},
+        {str(i): dc.noul("x") for i in range(101)},
+        {"": dc.noul("x")},
+        {"q": {"type": "bad"}},
+        {"q": {"type": "noul", "criteria": {"true": "ok", "other": "bad"}}},
+    ],
+)
+async def test_direct_validation(batch: dict[str, Any]) -> None:
+    async def fail(_: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("callback invoked")
+
+    def post(_: httpx.Request) -> httpx.Response:
+        pytest.fail("model invoked")
+
+    for adapter in (
+        dc.define_adapter(fail),
+        dc.typesafe_adapter(api_key="k", transport=httpx.MockTransport(post)),
+    ):
+        with pytest.raises(ValueError):
+            await adapter.decide("", batch)
+
+
+async def test_custom_wire_and_missing_answer() -> None:
+    @dc.define_adapter
+    async def model(req: dict[str, Any]) -> dict[str, Any]:
+        assert req["state"] == "a �"
+        assert req["questions"] == {"q": dc.score(["a ", "b�"], "x �")}
+        return {"model": "m", "calibrated": True, "answers": {}}
+
+    with pytest.raises(RuntimeError, match="adapter_protocol_error"):
+        await model.decide(
+            "a\x00\ud800",
+            {
+                "q": dc.score(
+                    ["a\x01", "b\udfff"], "x\x02\ud800", thresholds={"accept": 0.8}
+                )
+            },
+        )
+
+
+@pytest.mark.parametrize("keys", [("0", "1"), ("1", "2"), ("1", "2", "bad"), ("1",)])
+async def test_numeric_score(keys: tuple[str, ...]) -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "model": "m",
+            "calibrated": True,
+            "answers": {
+                "q": {
+                    "score": 1,
+                    "probabilities": dict(zip(keys, [0.9, 0.1, 0.3], strict=False)),
+                }
+            },
+        }
+
+    result = model.decide("", {"q": dc.score(["1", "2"])})
+    if "bad" in keys:
+        with pytest.raises(RuntimeError, match="adapter_protocol_error"):
+            await result
+    else:
+        answer = (await result)["answers"]["q"]
+        assert answer["probabilities"] == (
+            {"0": 0.9, "1": 0.1} if len(keys) == 2 else {"1": 0.9}
+        )
+        assert answer["confidence"] == 0.9
+
+
+@pytest.mark.parametrize("selected,extra", [("bad", {}), ("a", {"bad": 0.9})])
+async def test_undeclared_choice(selected: str, extra: dict[str, float]) -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "model": "m",
+            "calibrated": True,
+            "answers": {
+                "q": {
+                    "choice": selected,
+                    "probabilities": {"a": 0.1, "b": 0.2, **extra},
+                }
+            },
+        }
+
+    with pytest.raises(RuntimeError, match="adapter_protocol_error"):
+        await model.decide("", {"q": questions["c"]})
+
+
+async def test_custom_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    calls = 0
+
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise dc.AdapterError(status_code=429, retry_after_ms=50)
+        if calls == 2:
+            httpx.Response(
+                429,
+                request=httpx.Request("GET", "https://test"),
+                headers={"Retry-After": "2"},
+            ).raise_for_status()
+        return {"model": "m", "calibrated": True, "answers": {"q": {"noul": 1}}}
+
+    await dc.define_adapter(model).decide("", {"q": questions["q"]})
+    assert waits == [0.05, 2]
+    calls = 0
+    with pytest.raises(dc.AdapterError):
+        await dc.define_adapter(model, max_retries=0).decide("", {"q": questions["q"]})
+    assert calls == 1
+
+
+async def test_custom_retry_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    waits: list[float] = []
+    calls = 0
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise dc.AdapterError(status_code=429, retry_after_ms=60001)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    adapter = dc.define_adapter(model, backoff_max_ms=750, backoff_jitter=0)
+    with pytest.raises(dc.AdapterError):
+        await adapter.decide("", {"q": questions["q"]})
+    assert calls == 3
+    assert waits == [0.5, 0.75]

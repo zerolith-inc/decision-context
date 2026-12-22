@@ -13,6 +13,10 @@ Send = Callable[[Message], Awaitable[None]]
 App = Callable[[Message, Receive, Send], Awaitable[None]]
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError(value)
+
+
 def handler(engine: "DecisionEngine", path: str) -> App:
     async def app(scope: Message, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -46,7 +50,7 @@ def handler(engine: "DecisionEngine", path: str) -> App:
             if not event.get("more_body"):
                 break
         try:
-            data = json.loads(body)
+            data = json.loads(body, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
             return await respond(400, "invalid_json")
         if not isinstance(data, dict):
@@ -61,6 +65,8 @@ def handler(engine: "DecisionEngine", path: str) -> App:
                 state_budget=data.get("stateBudget"),
             )
         except ValueError as exc:
+            if str(exc) in ("invalid_chunks", "invalid_chunk"):
+                return await respond(422, "validation_error")
             return await respond(422, str(exc))
         except TimeoutError:
             return await respond(504, "upstream_timeout")

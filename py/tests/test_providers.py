@@ -105,3 +105,17 @@ async def test_parallel() -> None:
         "last",
     ]
     assert result["metadata"]["warnings"][0]["code"] == "timeout"
+
+
+async def test_html_comparisons() -> None:
+    def reply(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text='5 < 10 and 20 > 15 <span title="a > b">hello</span> &amp; &copy; &#65;',
+        )
+
+    provider = dc.http_provider("https://test", transport=httpx.MockTransport(reply))
+    assert (await provider.fetch(None))[0][
+        "content"
+    ] == "5 < 10 and 20 > 15 hello & © A"
