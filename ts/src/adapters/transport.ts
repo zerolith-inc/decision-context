@@ -1,4 +1,4 @@
-import { cancellable } from "../util.js";
+import { cancellable, record } from "../util.js";
 export interface RetryOptions {
   timeoutMs?: number;
   maxRetries?: number;
@@ -7,7 +7,12 @@ export interface RetryOptions {
   backoffJitter?: number;
   maxRetryAfterMs?: number;
 }
-function delay(headers: Headers | undefined, attempt: number, options: RetryOptions) {
+function delay(
+  headers: Headers | undefined,
+  attempt: number,
+  options: RetryOptions,
+  retryAfterMs?: number,
+) {
   const {
     backoffInitialMs = 500,
     backoffMaxMs = 5000,
@@ -15,6 +20,7 @@ function delay(headers: Headers | undefined, attempt: number, options: RetryOpti
     maxRetryAfterMs = 60000,
   } = options;
   const valid = (n: number) => Number.isFinite(n) && n >= 0 && n <= maxRetryAfterMs;
+  if (retryAfterMs !== undefined && valid(retryAfterMs)) return retryAfterMs;
   const ms = headers?.get("retry-after-ms")?.trim();
   if (ms && valid(Number(ms))) return Number(ms);
   const retry = headers?.get("retry-after")?.trim();
@@ -25,6 +31,51 @@ function delay(headers: Headers | undefined, attempt: number, options: RetryOpti
   return Math.round(
     Math.min(backoffInitialMs * 2 ** attempt, backoffMaxMs) * (1 - Math.random() * backoffJitter),
   );
+}
+async function sleep(signal: AbortSignal, wait: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await cancellable(
+      signal,
+      () =>
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, wait);
+        }),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function retryable(status: number) {
+  return status === 408 || status === 429 || (status >= 500 && status < 600);
+}
+export async function retryAdapter<T>(
+  run: () => Promise<T>,
+  options: RetryOptions,
+  signal: AbortSignal = new AbortController().signal,
+) {
+  for (let i = 0; ; i++) {
+    try {
+      return await cancellable(signal, run);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        i >= (options.maxRetries ?? 2) ||
+        !record(error) ||
+        !(typeof error.status === "number" ? retryable(error.status) : error.retryable === true)
+      )
+        throw error;
+      await sleep(
+        signal,
+        delay(
+          undefined,
+          i,
+          options,
+          typeof error.retryAfterMs === "number" ? error.retryAfterMs : undefined,
+        ),
+      );
+    }
+  }
 }
 export async function post(
   url: string,
@@ -61,26 +112,11 @@ export async function post(
       if (
         i >= (options.maxRetries ?? 2) ||
         error instanceof SyntaxError ||
-        (status &&
-          !response?.ok &&
-          status !== 408 &&
-          status !== 429 &&
-          (status < 500 || status >= 600))
+        (status && !response?.ok && !retryable(status))
       )
         throw error;
       const wait = delay(response?.headers, i, options);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        await cancellable(
-          signal,
-          () =>
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, wait);
-            }),
-        );
-      } finally {
-        clearTimeout(timer);
-      }
+      await sleep(signal, wait);
     }
   }
 }

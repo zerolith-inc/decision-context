@@ -35,7 +35,13 @@ const elapsed = (start: number) => Math.max(0, Date.now() - start);
 async function collect<I>(p: Provider<I>, input: I, stage: 1 | 2, parent: AbortSignal) {
   const start = Date.now(),
     { name, priority } = p;
-  const signal = AbortSignal.any([parent, AbortSignal.timeout(p.timeoutMs ?? 5000)]);
+  const timeout = new AbortController();
+  const signal = AbortSignal.any([parent, timeout.signal]);
+  // A pending provider alone does not keep Node alive with AbortSignal.timeout.
+  const timer = setTimeout(
+    () => timeout.abort(new DOMException("provider timeout", "TimeoutError")),
+    p.timeoutMs ?? 5000,
+  );
   const stat: ProviderStat = { name, stage, status: "ok", latencyMs: 0, chunkCount: 0 };
   try {
     const chunks = await cancellable(signal, () => p.fetch(input, { signal }));
@@ -55,6 +61,7 @@ async function collect<I>(p: Provider<I>, input: I, stage: 1 | 2, parent: AbortS
     const warning: ProviderWarning = { provider: name, stage, code, message };
     return { stat, warning };
   } finally {
+    clearTimeout(timer);
     stat.latencyMs = elapsed(start);
   }
 }

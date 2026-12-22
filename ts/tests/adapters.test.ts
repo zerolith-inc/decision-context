@@ -122,3 +122,121 @@ test("non-retryable responses and upstream refusals", async () => {
   expect((await adapter.decide(input)).answers.q).toEqual({ type: "refusal", reason: "policy" });
   expect(mock).toHaveBeenCalledTimes(2);
 });
+test("direct adapters validate batches before dispatch", async () => {
+  const decide = vi.fn();
+  vi.stubGlobal("fetch", decide);
+  for (const adapter of [typesafeAdapter(), defineAdapter({ decide })]) {
+    for (const batch of [
+      {},
+      Object.fromEntries(Array.from({ length: 101 }, (_, i) => [i, noul("ok")])),
+      { q: score(["x"]) },
+      { q: choice({ x: null }) },
+      { q: { type: "noul", criteria: { true: "ok", extra: "bad" } } },
+    ])
+      await expect(adapter.decide({ state: "", questions: batch as never })).rejects.toThrow(
+        /invalid_question/,
+      );
+  }
+  expect(decide).not.toHaveBeenCalled();
+});
+test("custom adapter receives sanitized wire input and must answer", async () => {
+  const decide = vi.fn().mockResolvedValue({ answers: {} });
+  await expect(
+    defineAdapter({ decide }).decide({
+      state: "a\0b",
+      questions: { q: noul("x\x7fy", { thresholds: { accept: 1 }, criteria: { true: "a\0b" } }) },
+    }),
+  ).rejects.toMatchObject({ name: "AdapterProtocolError" });
+  expect(decide.mock.calls[0][0]).toEqual({
+    state: "a b",
+    questions: { q: { type: "noul", instructions: "x y", criteria: { true: "a b", false: null } } },
+  });
+});
+test("custom adapter retries 429 within budget and cancels backoff", async () => {
+  const err = { status: 429, retryAfterMs: 0 };
+  const decide = vi.fn().mockRejectedValue(err);
+  await expect(defineAdapter({ decide }).decide(input)).rejects.toBe(err);
+  expect(decide).toHaveBeenCalledTimes(3);
+  await expect(defineAdapter({ decide }, { maxRetries: 0 }).decide(input)).rejects.toBe(err);
+  expect(decide).toHaveBeenCalledTimes(4);
+  const control = new AbortController();
+  decide.mockRejectedValue({ status: 429, retryAfterMs: 5000 });
+  const result = defineAdapter({ decide }).decide(input, { signal: control.signal });
+  setTimeout(() => control.abort(), 10);
+  await expect(result).rejects.toMatchObject({ name: "AbortError" });
+  expect(decide).toHaveBeenCalledTimes(5);
+});
+test("score indexes take precedence over numeric labels and reject extra keys", async () => {
+  for (const probabilities of [
+    { 0: 0.9, 1: 0.1 },
+    { 1: 0.9, 2: 0.1 },
+    { 0: 0.9, 1: 0.1, extra: 0 },
+  ]) {
+    const result = {
+      answers: { q: { type: "score", score: 0.1, confidence: 0.9, probabilities } },
+    };
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ ...result, choices: [{ message: { content: JSON.stringify(result) } }] }),
+    );
+    for (const adapter of [
+      typesafeAdapter(),
+      openaiCompatAdapter(),
+      defineAdapter({ decide: vi.fn().mockResolvedValue(result) }),
+    ]) {
+      const output = adapter.decide({ state: "", questions: { q: score(["1", "2"]) } });
+      if ("extra" in probabilities)
+        await expect(output).rejects.toMatchObject({ name: "AdapterProtocolError" });
+      else expect((await output).answers.q).toMatchObject({ probabilities: { 0: 0.9, 1: 0.1 } });
+    }
+  }
+});
+test("choice rejects undeclared winners and probability keys", async () => {
+  for (const winner of ["other", "a"]) {
+    const result = {
+      answers: {
+        q: {
+          type: "choice",
+          choice: winner,
+          confidence: 1,
+          probabilities: { a: 1, b: 0, ...(winner === "a" ? { other: 0 } : {}) },
+        },
+      },
+    };
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ ...result, choices: [{ message: { content: JSON.stringify(result) } }] }),
+    );
+    for (const adapter of [
+      typesafeAdapter(),
+      openaiCompatAdapter(),
+      defineAdapter({ decide: vi.fn().mockResolvedValue(result) }),
+    ])
+      await expect(
+        adapter.decide({ state: "", questions: { q: choice({ a: null, b: null }) } }),
+      ).rejects.toMatchObject({ name: "AdapterProtocolError" });
+  }
+});
+test("custom retry honors retryAfterMs then exponential delay", async () => {
+  vi.useFakeTimers();
+  try {
+    const decide = vi
+      .fn()
+      .mockRejectedValueOnce({ status: 429, retryAfterMs: 12 })
+      .mockRejectedValueOnce({ retryable: true })
+      .mockResolvedValue({
+        model: "m",
+        calibrated: true,
+        answers: { q: { type: "noul", noul: 1 } },
+      });
+    const result = defineAdapter({ decide }, { backoffInitialMs: 50, backoffJitter: 0 }).decide(
+      input,
+    );
+    await vi.advanceTimersByTimeAsync(11);
+    expect(decide).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(decide).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await result).answers.q).toEqual({ type: "noul", noul: 1 });
+  } finally {
+    vi.useRealTimers();
+  }
+});

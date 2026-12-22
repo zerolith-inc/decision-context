@@ -10,8 +10,11 @@ export function validChunk(c: ContextChunk) {
     !!c.id.trim() &&
     typeof c.content === "string" &&
     (c.priority == null || int32(c.priority)) &&
-    (c.metadata == null ||
-      (record(c.metadata) && Object.values(c.metadata).every((v) => typeof v === "string")))
+    (c.metadata === undefined ||
+      (record(c.metadata) &&
+        (Object.getPrototypeOf(c.metadata) === Object.prototype ||
+          Object.getPrototypeOf(c.metadata) === null) &&
+        Object.values(c.metadata).every((v) => typeof v === "string")))
   );
 }
 export function packState(sources: Source[], maxChars = 24000) {

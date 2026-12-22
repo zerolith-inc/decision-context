@@ -61,3 +61,10 @@ test("endpoint", async () => {
     ).status,
   ).toBe(504);
 });
+test("invalid chunk metadata is a validation error", async () => {
+  for (const metadata of [null, [], { a: 1 }]) {
+    const res = await request({ ...valid, chunks: [{ ...valid.chunks[0], metadata }] });
+    expect(res.status).toBe(422);
+    expect(await res.json()).toMatchObject({ error: { code: "validation_error" } });
+  }
+});

@@ -29,7 +29,7 @@ export function fetchHandler<I>(
         await decide({ ...body, signal: req.signal } as DecisionRequest<Questions, I>),
       );
     } catch (e) {
-      if (e instanceof ValidationError) return error(422, e.message);
+      if (e instanceof ValidationError) return error(422, "validation_error", e.message);
       if (e instanceof Error && e.name === "TimeoutError") return error(504, "timeout");
       return error(502, "upstream_error");
     }

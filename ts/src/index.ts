@@ -5,6 +5,7 @@ export { route } from "./router.js";
 export { packState, type Source } from "./packer.js";
 export * from "./providers/index.js";
 export {
+  AdapterProtocolError,
   defineAdapter,
   typesafeAdapter,
   vercelAdapter,

@@ -113,3 +113,53 @@ test("concurrent results retain registration order; raw state is opt-in", async 
     state: "### [first] first\n\uE000: before\n🚀: last\na\n\n### [second] second\nb",
   });
 });
+const refusing = {
+  async decide() {
+    return { model: "x", calibrated: true, answers: { q: { type: "refusal" as const } } };
+  },
+};
+test("optional provider rejects invalid metadata before packing", async () => {
+  const providers = [null, [], new Date(), { a: 1 }].map((metadata, i) =>
+    inlineProvider([{ id: String(i), content: "", metadata: metadata as never }]),
+  );
+  const { metadata } = await createDecisions({ providers, adapter: refusing }).decide({
+    questions: { q: noul("ok") },
+  });
+  expect(metadata.warnings.map((w) => w.code)).toEqual(providers.map(() => "error"));
+});
+test("pending providers use a referenced timer and abort on timeout", async () => {
+  const timers = vi.spyOn(globalThis, "setTimeout");
+  try {
+    let seen: AbortSignal | undefined;
+    const provider: Provider = {
+      name: "slow",
+      timeoutMs: 30,
+      fetch(_, { signal }) {
+        seen = signal;
+        return new Promise(() => {});
+      },
+    };
+    const result = createDecisions({ providers: [provider], adapter: refusing }).decide({
+      questions: { q: noul("ok") },
+    });
+    const timer = timers.mock.results[0]?.value;
+    expect(timer?.hasRef()).toBe(true);
+    expect((await result).metadata.warnings[0].code).toBe("timeout");
+    expect(seen?.aborted).toBe(true);
+  } finally {
+    timers.mockRestore();
+  }
+});
+test("HTML preserves comparisons, ignores quoted delimiters and decodes once", async () => {
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(
+        `<p>5 < 10 and 20 > 15</p><!-- > ignored --><span title="a > b" data-x='>'>hi</span><ScRiPt>if(a<b) bad()</SCRIPT><style>bad</style><NOSCRIPT>bad</noscript><br>&copy;&nbsp;&mdash;&ndash;&hellip;&euro;&#39;&#x1f600;&amp;lt;`,
+        { headers: { "Content-Type": "text/html" } },
+      ),
+  );
+  expect((await run(httpProvider("https://test")))[0].content).toBe(
+    "5 < 10 and 20 > 15\nhi\n© —–…€'😀&lt;",
+  );
+});

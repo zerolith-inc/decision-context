@@ -27,6 +27,31 @@ const entities: Record<string, string> = {
   nbsp: " ",
   copy: "©",
   reg: "®",
+  euro: "€",
+  pound: "£",
+  yen: "¥",
+  cent: "¢",
+  trade: "™",
+  bull: "•",
+  middot: "·",
+  laquo: "«",
+  raquo: "»",
+  times: "×",
+  divide: "÷",
+  plusmn: "±",
+  deg: "°",
+  sect: "§",
+  para: "¶",
+  ensp: " ",
+  emsp: " ",
+  thinsp: " ",
+  eacute: "é",
+  AMP: "&",
+  LT: "<",
+  GT: ">",
+  QUOT: '"',
+  COPY: "©",
+  REG: "®",
   ndash: "–",
   mdash: "—",
   hellip: "…",
@@ -35,15 +60,59 @@ const entities: Record<string, string> = {
   ldquo: "“",
   rdquo: "”",
 };
+const blocks = new Set(
+  "br p div article aside nav main li ul ol section header footer pre blockquote table tr td th h1 h2 h3 h4 h5 h6 hr".split(
+    " ",
+  ),
+);
 function extract(html: string) {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-    .replace(
-      /<\/?(?:br|p|div|article|aside|nav|main|li|ul|ol|section|header|footer|pre|blockquote|table|tr|td|th|h[1-6]|hr)\b[^>]*>/gi,
-      "\n",
-    )
-    .replace(/<[^>]*>/g, "")
+  const parts: string[] = [];
+  let i = 0;
+  while (i < html.length) {
+    const start = html.indexOf("<", i);
+    if (start < 0) {
+      parts.push(html.slice(i));
+      break;
+    }
+    parts.push(html.slice(i, start));
+    i = start + 1;
+    if (i === html.length || !/[a-zA-Z/!?]/.test(html[i])) {
+      parts.push("<");
+      continue;
+    }
+    if (html.startsWith("!--", i)) {
+      const end = html.indexOf("-->", i + 3);
+      if (end < 0) break;
+      i = end + 3;
+      continue;
+    }
+    const closing = html[i] === "/";
+    if (closing) i++;
+    const nameStart = i;
+    while (i < html.length && !/[\s/>]/.test(html[i])) i++;
+    const name = html.slice(nameStart, i).toLowerCase();
+    let quote = "";
+    while (i < html.length) {
+      const ch = html[i++];
+      if (quote) {
+        if (ch === quote) quote = "";
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === ">") break;
+    }
+    if (!closing && (name === "script" || name === "style" || name === "noscript")) {
+      // Raw text may contain arbitrary '<' or quotes. Only its end tag changes state.
+      const end = /<\/(script|style|noscript)\s*>/gi;
+      end.lastIndex = i;
+      let match;
+      do {
+        match = end.exec(html);
+      } while (match && match[1].toLowerCase() !== name);
+      if (!match) break;
+      i = end.lastIndex;
+    } else if (blocks.has(name)) parts.push("\n");
+  }
+  return parts
+    .join("")
     .replace(/&(#x[\da-f]+|#\d+|\w+);/gi, (s, k: string) => {
       if (!k.startsWith("#")) return Object.hasOwn(entities, k) ? entities[k] : s;
       const n = Number(k.slice(1).replace(/^x/i, "0x"));

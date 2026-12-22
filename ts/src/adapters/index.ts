@@ -1,7 +1,8 @@
 import type { Adapter, Question, Questions, RawAnswer } from "../types.js";
 import { wireQuestions } from "../replay.js";
 import { env, record } from "../util.js";
-import { post, type RetryOptions } from "./transport.js";
+import { validateQuestions } from "../router.js";
+import { retryAdapter, post, type RetryOptions } from "./transport.js";
 import { completion, parseCompletion } from "./compat.js";
 export interface AdapterOptions extends RetryOptions {
   apiKey?: string;
@@ -10,11 +11,44 @@ export interface AdapterOptions extends RetryOptions {
   model?: string;
   responseFormat?: "json_schema" | "json_object";
 }
-export function defineAdapter(adapter: Adapter): Adapter {
-  return adapter;
+export class AdapterProtocolError extends Error {
+  override name = "AdapterProtocolError";
+}
+export function defineAdapter(
+  adapter: Adapter,
+  options: Omit<RetryOptions, "timeoutMs"> = {},
+): Adapter {
+  return checkedAdapter({
+    decide(input, context) {
+      return retryAdapter(() => adapter.decide(input, context), options, context?.signal);
+    },
+  });
+}
+function checkedAdapter(adapter: Adapter): Adapter {
+  return {
+    async decide(input, context) {
+      validateQuestions(input.questions);
+      const state = clean(input.state);
+      const questions: Questions = JSON.parse(
+        JSON.stringify(wireQuestions(input.questions), (_, v) =>
+          typeof v === "string" ? clean(v) : v,
+        ),
+      );
+
+      const result = await adapter.decide({ ...input, state, questions }, context);
+      const answers = { ...result?.answers };
+      for (const [key, q] of Object.entries(questions)) {
+        const a = answers[key];
+        if (q.type === "score" && a?.type === "score" && record(a.probabilities))
+          answers[key] = { ...a, probabilities: indexScores(q.criteria, a.probabilities) };
+      }
+      checkAnswers(questions, answers);
+      return { ...result, answers };
+    },
+  };
 }
 function protocol(): never {
-  throw Error("adapter protocol error");
+  throw new AdapterProtocolError("adapter protocol error");
 }
 function clamp(n: unknown) {
   if (typeof n !== "number" || !Number.isFinite(n)) protocol();
@@ -39,8 +73,22 @@ export function checkAnswers(questions: Questions, answers: Record<string, RawAn
     if (a.type === "score" && !Number.isFinite(a.score)) protocol();
     const keys =
       q.type === "score" ? q.criteria.map((_, i) => String(i)) : Object.keys(q.criteria!);
-    for (const k of keys) if (clamp(a.probabilities[k]) !== a.probabilities[k]) protocol();
+    if (Object.keys(a.probabilities).length !== keys.length) protocol();
+    for (const k of keys)
+      if (!Object.hasOwn(a.probabilities, k) || clamp(a.probabilities[k]) !== a.probabilities[k])
+        protocol();
   }
+}
+function indexScores<T>(criteria: readonly string[], values: Record<string, T>) {
+  const indices = criteria.map((_, i) => String(i));
+  if (Object.keys(values).every((k) => indices.includes(k))) return values;
+  return Object.fromEntries(
+    Object.entries(values).map(([label, value]) => {
+      const index = criteria.indexOf(label);
+      if (index < 0) protocol();
+      return [String(index), value];
+    }),
+  );
 }
 function normalize(q: Question, a: any): RawAnswer {
   if (!record(a)) protocol();
@@ -51,14 +99,10 @@ function normalize(q: Question, a: any): RawAnswer {
   if (q.type === "noul") return { type: "noul", noul: clamp(a.noul) };
   const values = a.probabilities ?? a.scores;
   if (!record(values)) protocol();
-  const probabilities: Record<string, number> = Object.create(null);
-  if (q.type === "score") {
-    const indexed = q.criteria.every((_, i) => Object.hasOwn(values, i));
-    q.criteria.forEach((label, i) => {
-      probabilities[i] = clamp(values[indexed ? i : label]);
-    });
-  } else for (const key of Object.keys(q.criteria)) probabilities[key] = clamp(values[key]);
-  const confidence = clamp(a.confidence ?? Math.max(...Object.values(probabilities)));
+  const probabilities = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, clamp(v)]));
+  const confidence = clamp(
+    a.confidence ?? Object.values(probabilities).reduce((max, v) => Math.max(max, v), 0),
+  );
   if (q.type === "choice" && typeof a.choice === "string")
     return { type: "choice", choice: a.choice, probabilities, confidence };
   if (q.type === "score" && typeof a.score === "number")
@@ -79,7 +123,7 @@ function builtin(
 ): Adapter {
   const compat = kind === "compat",
     cf = kind === "cloudflare";
-  return defineAdapter({
+  return checkedAdapter({
     async decide(input, { signal } = {}) {
       const model = input.model ?? opts.model ?? defaultModel;
       const account = opts.accountId ?? env("CLOUDFLARE_ACCOUNT_ID");
@@ -91,12 +135,7 @@ function builtin(
           : "/v1/systemone";
       const root = (opts.baseUrl ?? base).replace(/\/+$/, "");
       const url = root.endsWith(suffix) ? root : root + suffix;
-      const state = clean(input.state);
-      const questions: Questions = JSON.parse(
-        JSON.stringify(wireQuestions(input.questions), (_, v) =>
-          typeof v === "string" ? clean(v) : v,
-        ),
-      );
+      const { state, questions } = input;
       const payload = compat
         ? completion(model, state, questions, opts.responseFormat === "json_object")
         : cf
@@ -115,7 +154,7 @@ function builtin(
       const answers = Object.fromEntries(
         Object.entries(questions).map(([k, q]) => [k, normalize(q, raw?.[k])]),
       );
-      checkAnswers(questions, answers);
+
       const usage = data.usage;
       return {
         model: data.model ?? model,
