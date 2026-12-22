@@ -50,9 +50,8 @@ def _extract_json_message(data: object) -> str:
 
 
 def truncate_utf8_bytes(raw: bytes, max_bytes: int = MAX_ERROR_BYTES) -> str:
-    truncated = len(raw) > max_bytes
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    return decoder.decode(raw[:max_bytes], final=not truncated)
+    return decoder.decode(raw[:max_bytes], final=len(raw) < max_bytes)
 
 
 def extract_error_detail(raw: bytes) -> tuple[str, str]:
@@ -68,14 +67,14 @@ def extract_error_detail(raw: bytes) -> tuple[str, str]:
     return body, detail or trimmed
 
 
-async def _read_error_bytes(response: httpx.Response) -> bytes:
-    limit = MAX_ERROR_BYTES + 1
+async def _read_error_bytes(response: httpx.Response, timeout_seconds: float) -> bytes:
     buf = bytearray()
     try:
-        async for chunk in response.aiter_bytes():
-            buf.extend(chunk[: limit - len(buf)])
-            if len(buf) >= limit:
-                break
+        async with asyncio.timeout(timeout_seconds):
+            async for chunk in response.aiter_bytes():
+                buf.extend(chunk[: MAX_ERROR_BYTES - len(buf)])
+                if len(buf) >= MAX_ERROR_BYTES:
+                    break
     except (httpx.HTTPError, TimeoutError):
         pass
     return bytes(buf)
@@ -90,31 +89,36 @@ async def post_json(
     *,
     max_retry_after_ms: int = 60000,
 ) -> tuple[Obj, int]:
-    async with asyncio.timeout(timeout_seconds):
-        async with http.stream(
-            "POST",
-            url,
-            json=payload,
-            headers=headers,
-            timeout=timeout_seconds,
-        ) as response:
-            status_code = response.status_code
-            if not 200 <= status_code < 300:
-                raw = await _read_error_bytes(response)
-                body, detail = extract_error_detail(raw)
-                message = (
-                    f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
-                )
-                retry_after_ms = parse_retry_after_ms(
-                    response.headers, max_retry_after_ms
-                )
-                raise AdapterError(
-                    message,
-                    status_code=status_code,
-                    body=body,
-                    retry_after_ms=retry_after_ms,
-                )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds
+    stream_cm = http.stream(
+        "POST",
+        url,
+        json=payload,
+        headers=headers,
+        timeout=timeout_seconds,
+    )
+    async with asyncio.timeout_at(deadline):
+        response = await stream_cm.__aenter__()
+    try:
+        status_code = response.status_code
+        if not 200 <= status_code < 300:
+            raw = await _read_error_bytes(response, max(0.0, deadline - loop.time()))
+            body, detail = extract_error_detail(raw)
+            message = (
+                f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
+            )
+            retry_after_ms = parse_retry_after_ms(response.headers, max_retry_after_ms)
+            raise AdapterError(
+                message,
+                status_code=status_code,
+                body=body,
+                retry_after_ms=retry_after_ms,
+            )
+        async with asyncio.timeout_at(deadline):
             await response.aread()
+    finally:
+        await stream_cm.__aexit__(None, None, None)
     try:
         data = response.json()
     except ValueError as exc:

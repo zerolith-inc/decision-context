@@ -776,22 +776,50 @@ async def test_custom_adapter_mutating_questions_still_enforces_missing_answer()
         await model.decide("ctx", {"q": questions["q"]})
 
 
-async def test_error_body_stops_at_4kib_and_does_not_retry_400() -> None:
+@pytest.mark.parametrize("size", [4096, 4097, 8192])
+async def test_error_body_stops_at_4kib_and_does_not_retry_400(size: int) -> None:
     calls = 0
 
-    class TrailingFailStream(httpx.AsyncByteStream):
+    class TrailingStallStream(httpx.AsyncByteStream):
         async def __aiter__(self) -> AsyncIterator[bytes]:
-            yield b"bad model".ljust(8192)
-            raise httpx.ReadError("should not read past 4 KiB")
+            yield b"bad model".ljust(size)
+            await asyncio.sleep(1)
 
     def reply(_: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        return httpx.Response(400, stream=TrailingFailStream())
+        return httpx.Response(400, stream=TrailingStallStream())
 
     adapter = dc.typesafe_adapter(
         api_key="test",
         transport=httpx.MockTransport(reply),
+        timeout_ms=100,
+        backoff_initial_ms=1,
+    )
+    with pytest.raises(dc.AdapterError) as exc_info:
+        await adapter.decide("", {"q": questions["q"]})
+    assert calls == 1
+    assert exc_info.value.status_code == 400
+    assert "bad model" in str(exc_info.value)
+
+
+async def test_stalled_short_400_error_body_does_not_retry() -> None:
+    calls = 0
+
+    class ShortStallStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"bad model"
+            await asyncio.sleep(1)
+
+    def reply(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, stream=ShortStallStream())
+
+    adapter = dc.typesafe_adapter(
+        api_key="test",
+        transport=httpx.MockTransport(reply),
+        timeout_ms=50,
         backoff_initial_ms=1,
     )
     with pytest.raises(dc.AdapterError) as exc_info:
