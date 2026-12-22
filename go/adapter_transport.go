@@ -104,38 +104,49 @@ func extractErrorDetail(body string) string {
 		return ""
 	}
 
-	var payload struct {
-		Error  json.RawMessage `json:"error"`
-		Errors []struct {
-			Message string `json:"message"`
-		} `json:"errors"`
-		Message string `json:"message"`
-		Detail  string `json:"detail"`
-	}
-	if json.Unmarshal([]byte(trimmed), &payload) != nil {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &fields) != nil {
 		return trimmed
 	}
 
-	if len(payload.Error) > 0 {
+	if raw, ok := fields["error"]; ok {
 		var nested struct {
 			Message string `json:"message"`
 		}
-		if json.Unmarshal(payload.Error, &nested) == nil {
+		if json.Unmarshal(raw, &nested) == nil {
 			if msg := strings.TrimSpace(nested.Message); msg != "" {
 				return msg
 			}
 		}
 	}
-	if len(payload.Errors) > 0 {
-		if msg := strings.TrimSpace(payload.Errors[0].Message); msg != "" {
-			return msg
+	if raw, ok := fields["errors"]; ok {
+		var items []json.RawMessage
+		if json.Unmarshal(raw, &items) == nil && len(items) > 0 {
+			var firstObj struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(items[0], &firstObj) == nil {
+				if msg := strings.TrimSpace(firstObj.Message); msg != "" {
+					return msg
+				}
+			}
+			var firstStr string
+			if json.Unmarshal(items[0], &firstStr) == nil {
+				if msg := strings.TrimSpace(firstStr); msg != "" {
+					return msg
+				}
+			}
 		}
 	}
-	if msg := strings.TrimSpace(payload.Message); msg != "" {
-		return msg
-	}
-	if msg := strings.TrimSpace(payload.Detail); msg != "" {
-		return msg
+	for _, key := range []string{"message", "detail"} {
+		if raw, ok := fields[key]; ok {
+			var s string
+			if json.Unmarshal(raw, &s) == nil {
+				if msg := strings.TrimSpace(s); msg != "" {
+					return msg
+				}
+			}
+		}
 	}
 
 	return trimmed

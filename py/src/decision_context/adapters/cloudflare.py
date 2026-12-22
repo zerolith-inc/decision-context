@@ -68,7 +68,7 @@ def cloudflare_adapter(
         payload = {key: value for key, value in request.items() if key != "model"}
 
         async with session(client, transport) as http:
-            data = await retry_async(
+            data, status_code = await retry_async(
                 lambda: post_json(
                     http,
                     url,
@@ -88,7 +88,7 @@ def cloudflare_adapter(
             if not data["success"]:
                 raise AdapterError(
                     _extract_cloudflare_errors(data),
-                    status_code=200,
+                    status_code=status_code,
                     body=truncate_utf8_bytes(
                         json.dumps(data, ensure_ascii=False).encode("utf-8")
                     ),

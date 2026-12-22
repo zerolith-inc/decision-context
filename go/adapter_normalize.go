@@ -17,19 +17,12 @@ func normalizeUsage(raw json.RawMessage) *Usage {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	var wire struct {
-		InputTokens       *int `json:"inputTokens"`
-		InputTokensSnake  *int `json:"input_tokens"`
-		PromptTokens      *int `json:"prompt_tokens"`
-		OutputTokens      *int `json:"outputTokens"`
-		OutputTokensSnake *int `json:"output_tokens"`
-		CompletionTokens  *int `json:"completion_tokens"`
-	}
-	if json.Unmarshal(raw, &wire) != nil {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
 		return nil
 	}
-	input := firstNonNilInt(wire.InputTokens, wire.InputTokensSnake, wire.PromptTokens)
-	output := firstNonNilInt(wire.OutputTokens, wire.OutputTokensSnake, wire.CompletionTokens)
+	input := firstValidInt(fields, "inputTokens", "input_tokens", "prompt_tokens")
+	output := firstValidInt(fields, "outputTokens", "output_tokens", "completion_tokens")
 	if input == nil && output == nil {
 		return nil
 	}
@@ -39,11 +32,15 @@ func normalizeUsage(raw json.RawMessage) *Usage {
 	}
 }
 
-func firstNonNilInt(values ...*int) *int {
-	for _, v := range values {
-		if v != nil {
-			copied := *v
-			return &copied
+func firstValidInt(fields map[string]json.RawMessage, keys ...string) *int {
+	for _, key := range keys {
+		raw, ok := fields[key]
+		if !ok || len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var value int
+		if json.Unmarshal(raw, &value) == nil {
+			return &value
 		}
 	}
 	return nil

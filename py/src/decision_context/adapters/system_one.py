@@ -63,7 +63,7 @@ def build_system_one_adapter(
         payload = {**request, "model": chosen}
 
         async with session(client, transport) as http:
-            data = await retry_async(
+            data, _ = await retry_async(
                 lambda: post_json(
                     http,
                     url,

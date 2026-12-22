@@ -71,11 +71,13 @@ def extract_error_detail(raw: bytes) -> tuple[str, str]:
 async def _read_error_bytes(response: httpx.Response) -> bytes:
     limit = MAX_ERROR_BYTES + 1
     buf = bytearray()
-    async for chunk in response.aiter_bytes():
-        remaining = limit - len(buf)
-        if remaining <= 0:
-            break
-        buf.extend(chunk[:remaining])
+    try:
+        async for chunk in response.aiter_bytes():
+            buf.extend(chunk[: limit - len(buf)])
+            if len(buf) >= limit:
+                break
+    except (httpx.HTTPError, TimeoutError):
+        pass
     return bytes(buf)
 
 
@@ -87,7 +89,7 @@ async def post_json(
     timeout_seconds: float,
     *,
     max_retry_after_ms: int = 60000,
-) -> Obj:
+) -> tuple[Obj, int]:
     async with asyncio.timeout(timeout_seconds):
         async with http.stream(
             "POST",
@@ -96,20 +98,19 @@ async def post_json(
             headers=headers,
             timeout=timeout_seconds,
         ) as response:
-            if not 200 <= response.status_code < 300:
+            status_code = response.status_code
+            if not 200 <= status_code < 300:
                 raw = await _read_error_bytes(response)
                 body, detail = extract_error_detail(raw)
                 message = (
-                    f"HTTP {response.status_code}: {detail}"
-                    if detail
-                    else f"HTTP {response.status_code}"
+                    f"HTTP {status_code}: {detail}" if detail else f"HTTP {status_code}"
                 )
                 retry_after_ms = parse_retry_after_ms(
                     response.headers, max_retry_after_ms
                 )
                 raise AdapterError(
                     message,
-                    status_code=response.status_code,
+                    status_code=status_code,
                     body=body,
                     retry_after_ms=retry_after_ms,
                 )
@@ -124,4 +125,4 @@ async def post_json(
         raise AdapterProtocolError(
             "adapter_protocol_error: response must be a JSON object"
         )
-    return data
+    return data, status_code

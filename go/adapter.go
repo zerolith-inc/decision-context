@@ -61,7 +61,7 @@ func (a retryingAdapter) Decide(ctx context.Context, in AdapterInput) (AdapterOu
 			}
 			attempt := retryAttemptResult{err: err, retryable: retryableAdapterError(err)}
 			var adapterErr *AdapterError
-			if errors.As(err, &adapterErr) && adapterErr.RetryAfter > 0 && adapterErr.RetryAfter <= maxWait {
+			if errors.As(err, &adapterErr) && adapterErr != nil && adapterErr.RetryAfter > 0 && adapterErr.RetryAfter <= maxWait {
 				attempt.retryAfter, attempt.hasRetryAfter = adapterErr.RetryAfter, true
 			}
 			return res, attempt
@@ -124,6 +124,9 @@ func retryableAdapterError(err error) bool {
 	}
 	var adapterErr *AdapterError
 	if errors.As(err, &adapterErr) {
+		if adapterErr == nil {
+			return false
+		}
 		return retryableStatus(adapterErr.StatusCode)
 	}
 	var status interface{ StatusCode() int }

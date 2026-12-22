@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -773,3 +774,45 @@ async def test_custom_adapter_mutating_questions_still_enforces_missing_answer()
 
     with pytest.raises(dc.AdapterProtocolError):
         await model.decide("ctx", {"q": questions["q"]})
+
+
+async def test_error_body_stops_at_4kib_and_does_not_retry_400() -> None:
+    calls = 0
+
+    class TrailingFailStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"bad model".ljust(8192)
+            raise httpx.ReadError("should not read past 4 KiB")
+
+    def reply(_: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(400, stream=TrailingFailStream())
+
+    adapter = dc.typesafe_adapter(
+        api_key="test",
+        transport=httpx.MockTransport(reply),
+        backoff_initial_ms=1,
+    )
+    with pytest.raises(dc.AdapterError) as exc_info:
+        await adapter.decide("", {"q": questions["q"]})
+    assert calls == 1
+    assert exc_info.value.status_code == 400
+    assert "bad model" in str(exc_info.value)
+
+
+async def test_cloudflare_envelope_error_preserves_non_200_status() -> None:
+    def reply(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            202, json={"success": False, "errors": [{"message": "invalid model"}]}
+        )
+
+    adapter = dc.cloudflare_adapter(
+        api_key="test",
+        account_id="abc",
+        transport=httpx.MockTransport(reply),
+    )
+    with pytest.raises(dc.AdapterError) as exc_info:
+        await adapter.decide("", {"q": questions["q"]})
+    assert exc_info.value.status_code == 202
+    assert "invalid model" in str(exc_info.value)

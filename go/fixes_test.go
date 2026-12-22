@@ -368,3 +368,33 @@ func TestDefineAdapterRetriesTransientErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestRound2ReviewRegressions(t *testing.T) {
+	t.Run("typed-nil *AdapterError does not panic in retry classifier", func(t *testing.T) {
+		a := DefineAdapter(func(context.Context, AdapterInput) (AdapterOutput, error) {
+			var err *AdapterError
+			return AdapterOutput{}, err
+		})
+		_, err := a.Decide(t.Context(), AdapterInput{Questions: Questions{"q": Noul("ok?")}})
+		if err == nil {
+			t.Fatal("expected typed-nil error to be returned")
+		}
+	})
+
+	t.Run("normalizeUsage ignores lower-priority alias type mismatch", func(t *testing.T) {
+		usage := normalizeUsage(json.RawMessage(`{"inputTokens":10,"outputTokens":3,"prompt_tokens":"10"}`))
+		if usage == nil || usage.InputTokens == nil || *usage.InputTokens != 10 || usage.OutputTokens == nil || *usage.OutputTokens != 3 {
+			t.Fatalf("got %+v, want input=10 output=3", usage)
+		}
+	})
+
+	t.Run("extractErrorDetail handles structured detail alongside error.message", func(t *testing.T) {
+		got := (&AdapterError{
+			StatusCode: 422,
+			Body:       `{"error":{"message":"invalid model"},"detail":[{"field":"model"}]}`,
+		}).Error()
+		if got != "HTTP 422: invalid model" {
+			t.Fatalf("got %q want %q", got, "HTTP 422: invalid model")
+		}
+	})
+}

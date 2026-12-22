@@ -779,3 +779,28 @@ test("custom adapter honors Retry-After header on thrown Response and rejects mu
     { name: "AdapterProtocolError" },
   );
 });
+
+test("stalled HTTP 400 error body does not retry and preserves AdapterError", async () => {
+  let calls = 0;
+  const customFetch: typeof fetch = async () => {
+    calls++;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("bad model"));
+      },
+    });
+    return new Response(stream, { status: 400 });
+  };
+  const adapter = typesafeAdapter({
+    apiKey: "test",
+    timeoutMs: 40,
+    backoffInitialMs: 1,
+    fetch: customFetch,
+  });
+  await expect(adapter.decide(simpleInput)).rejects.toMatchObject({
+    name: "AdapterError",
+    status: 400,
+    message: "HTTP 400: bad model",
+  });
+  expect(calls).toBe(1);
+});

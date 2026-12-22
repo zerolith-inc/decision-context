@@ -1,11 +1,7 @@
 use crate::{AdapterConfig, Error};
 use backon::ExponentialBuilder;
 use reqwest::header::HeaderMap;
-use std::{
-    collections::hash_map::RandomState,
-    hash::BuildHasher,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 pub(crate) fn backoff_builder(config: &AdapterConfig) -> ExponentialBuilder {
     let max = config.backoff_max_ms;
@@ -21,7 +17,7 @@ pub(crate) fn adjust_delay(
     err: &Error,
     dur: Option<Duration>,
 ) -> Option<Duration> {
-    adjust_delay_with(config, err, dur, rand_unit)
+    adjust_delay_with(config, err, dur, fastrand::f64)
 }
 
 fn adjust_delay_with(
@@ -53,11 +49,6 @@ fn adjust_delay_with(
             .unwrap_or(clamped_base)
             .min(max_delay),
     )
-}
-
-fn rand_unit() -> f64 {
-    let bits = RandomState::new().hash_one(0u64) >> 11;
-    (bits as f64) / ((1u64 << 53) as f64)
 }
 
 pub(crate) fn parse_retry_after(headers: &HeaderMap, max_ms: u64) -> Option<Duration> {

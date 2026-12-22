@@ -24,16 +24,19 @@ export async function readBodyPrefix(
     const chunks: Uint8Array[] = [];
     let total = 0;
     while (total < maxBytes) {
-      signal?.throwIfAborted();
-      const { done, value } = await (signal
-        ? cancellable(signal, () => reader.read())
-        : reader.read());
-      if (done) break;
-      const slice = value.subarray(0, maxBytes - total);
+      if (signal?.aborted) break;
+      let next: ReadableStreamReadResult<Uint8Array>;
+      try {
+        next = await (signal ? cancellable(signal, () => reader.read()) : reader.read());
+      } catch {
+        break;
+      }
+      if (next.done) break;
+      const slice = next.value.subarray(0, maxBytes - total);
       chunks.push(slice);
       total += slice.length;
     }
-    if (total === maxBytes) void reader.cancel().catch(() => {});
+    if (total === maxBytes || signal?.aborted) void reader.cancel().catch(() => {});
     const merged = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {

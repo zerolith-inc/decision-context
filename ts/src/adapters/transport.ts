@@ -110,10 +110,8 @@ export function postJson(
             response.body,
             ERROR_BODY_MAX_BYTES,
             attemptSignal,
-          ).catch((error) => {
-            if (attemptSignal.aborted) throw error;
-            return "";
-          });
+          ).catch(() => "");
+          if (outerSignal.aborted) throw outerSignal.reason;
           const detail = extractErrorDetail(body);
           const status = response.status;
           const retryAfterMs = parseRetryAfterMs(response.headers, options.maxRetryAfterMs);
@@ -130,6 +128,7 @@ export function postJson(
         return { status: response.status, data: JSON.parse(rawText) as unknown, rawText };
       } catch (error) {
         if (outerSignal.aborted) throw outerSignal.reason;
+        if (error instanceof AdapterError) throw error;
         if (timeoutSignal.aborted) throw timeoutSignal.reason;
         throw error;
       }
