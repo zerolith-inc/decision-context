@@ -8,74 +8,117 @@ import (
 	"unicode/utf8"
 )
 
+const truncationSuffix = "\n...[truncated]"
+
+// ProviderOutput groups the chunks returned by a single provider.
 type ProviderOutput struct {
 	Name     string
 	Priority int32
 	Chunks   []ContextChunk
 }
 
-func normalize(s string) string {
-	return strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(strings.ToValidUTF8(s, "�"))
+func normalizeNewlines(s string) string {
+	valid := strings.ToValidUTF8(s, "\uFFFD")
+	return strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(valid)
 }
-func header(s string) string { return strings.ReplaceAll(normalize(s), "\n", " ") }
+
+func sanitizeHeader(s string) string {
+	return strings.ReplaceAll(normalizeNewlines(s), "\n", " ")
+}
+
+func formatChunkHeader(source string, chunk ContextChunk, hasPriorContent bool) string {
+	var b strings.Builder
+	if hasPriorContent {
+		b.WriteString("\n\n")
+	}
+	b.WriteString("### [")
+	b.WriteString(sanitizeHeader(source))
+	b.WriteString("] ")
+	b.WriteString(sanitizeHeader(chunk.ID))
+	b.WriteByte('\n')
+	for _, key := range slices.Sorted(maps.Keys(chunk.Metadata)) {
+		b.WriteString(sanitizeHeader(key))
+		b.WriteString(": ")
+		b.WriteString(sanitizeHeader(chunk.Metadata[key]))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// Pack deduplicates, sorts, and deterministically packs provider chunks into a
+// single state string bounded by budget Unicode code points.
 func Pack(outputs []ProviderOutput, budget int) (string, StateStats, error) {
-	stats := StateStats{0, budget, []string{}, []string{}, []string{}}
+	stats := StateStats{
+		MaxChars:        budget,
+		IncludedChunks:  []string{},
+		TruncatedChunks: []string{},
+		DroppedChunks:   []string{},
+	}
 	if budget < 1 {
 		return "", stats, invalid("invalid_budget", "maxChars must be positive")
 	}
-	type item struct {
-		ContextChunk
+
+	type candidate struct {
+		chunk    ContextChunk
 		source   string
 		priority int32
 	}
-	var items []item
-	for _, o := range outputs {
-		for _, c := range o.Chunks {
-			if strings.TrimSpace(c.ID) == "" {
+
+	var candidates []candidate
+	for _, output := range outputs {
+		for _, chunk := range output.Chunks {
+			if strings.TrimSpace(chunk.ID) == "" {
 				return "", stats, invalid("invalid_chunk", "empty id")
 			}
-			p := o.Priority
-			if c.Priority != nil {
-				p = *c.Priority
+			priority := output.Priority
+			if chunk.Priority != nil {
+				priority = *chunk.Priority
 			}
-			items = append(items, item{c, o.Name, p})
+			candidates = append(candidates, candidate{
+				chunk:    chunk,
+				source:   output.Name,
+				priority: priority,
+			})
 		}
 	}
-	// Stable sorting puts the winning occurrence of each ID first.
-	slices.SortStableFunc(items, func(a, b item) int { return cmp.Compare(b.priority, a.priority) })
-	seen := map[string]bool{}
+
+	// Stable sort preserves registration order on ties, so the first occurrence wins dedup.
+	slices.SortStableFunc(candidates, func(a, b candidate) int {
+		return cmp.Compare(b.priority, a.priority)
+	})
+
+	seen := make(map[string]bool, len(candidates))
 	var state strings.Builder
-	const suffix = "\n...[truncated]"
-	for _, c := range items {
-		if seen[c.ID] {
+	suffixLen := utf8.RuneCountInString(truncationSuffix)
+
+	for _, item := range candidates {
+		if seen[item.chunk.ID] {
 			continue
 		}
-		seen[c.ID] = true
-		h := "### [" + header(c.source) + "] " + header(c.ID) + "\n"
-		if stats.CharCount > 0 {
-			h = "\n\n" + h
-		}
-		for _, k := range slices.Sorted(maps.Keys(c.Metadata)) {
-			h += header(k) + ": " + header(c.Metadata[k]) + "\n"
-		}
-		n := utf8.RuneCountInString(h)
-		avail := budget - stats.CharCount - n
-		body := normalize(c.Content)
-		length := utf8.RuneCountInString(body)
+		seen[item.chunk.ID] = true
+
+		header := formatChunkHeader(item.source, item.chunk, stats.CharCount > 0)
+		headerLen := utf8.RuneCountInString(header)
+		avail := budget - stats.CharCount - headerLen
+		body := normalizeNewlines(item.chunk.Content)
+		bodyLen := utf8.RuneCountInString(body)
+
 		switch {
-		case length <= avail:
-			stats.IncludedChunks = append(stats.IncludedChunks, c.ID)
-		case avail > len(suffix):
-			body = string([]rune(body)[:avail-len(suffix)]) + suffix
-			length = avail
-			stats.TruncatedChunks = append(stats.TruncatedChunks, c.ID)
+		case bodyLen <= avail:
+			stats.IncludedChunks = append(stats.IncludedChunks, item.chunk.ID)
+		case avail >= 1+suffixLen:
+			body = string([]rune(body)[:avail-suffixLen]) + truncationSuffix
+			bodyLen = avail
+			stats.TruncatedChunks = append(stats.TruncatedChunks, item.chunk.ID)
 		default:
-			stats.DroppedChunks = append(stats.DroppedChunks, c.ID)
+			stats.DroppedChunks = append(stats.DroppedChunks, item.chunk.ID)
 			continue
 		}
-		state.WriteString(h)
+
+		state.WriteString(header)
 		state.WriteString(body)
-		stats.CharCount += n + length
+		stats.CharCount += headerLen + bodyLen
 	}
+
 	return state.String(), stats, nil
 }
