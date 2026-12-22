@@ -50,9 +50,9 @@ function checkedAdapter(adapter: Adapter): Adapter {
 function protocol(): never {
   throw new AdapterProtocolError("adapter protocol error");
 }
-function clamp(n: unknown) {
-  if (typeof n !== "number" || !Number.isFinite(n)) protocol();
-  return Math.max(0, Math.min(1, n));
+function probability(n: unknown) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0 || n > 1) protocol();
+  return n;
 }
 export function checkAnswers(questions: Questions, answers: Record<string, RawAnswer>) {
   for (const [name, q] of Object.entries(questions)) {
@@ -61,22 +61,29 @@ export function checkAnswers(questions: Questions, answers: Record<string, RawAn
     if (a?.type === "refusal") continue;
     if (a?.type !== q.type) protocol();
     if (a.type === "noul") {
-      if (clamp(a.noul) !== a.noul) protocol();
+      probability(a.noul);
       continue;
     }
-    if (clamp(a.confidence) !== a.confidence || !record(a.probabilities)) protocol();
+    probability(a.confidence);
+    if (!record(a.probabilities)) protocol();
     if (
       a.type === "choice" &&
       (typeof a.choice !== "string" || !Object.hasOwn(q.criteria!, a.choice))
     )
       protocol();
-    if (a.type === "score" && !Number.isFinite(a.score)) protocol();
-    const keys =
-      q.type === "score" ? q.criteria.map((_, i) => String(i)) : Object.keys(q.criteria!);
-    if (Object.keys(a.probabilities).length !== keys.length) protocol();
-    for (const k of keys)
-      if (!Object.hasOwn(a.probabilities, k) || clamp(a.probabilities[k]) !== a.probabilities[k])
-        protocol();
+    const entries = Object.entries(a.probabilities);
+    if (!entries.length) protocol();
+    if (
+      a.type === "score" &&
+      q.type === "score" &&
+      (!Number.isFinite(a.score) || a.score < 0 || a.score > q.criteria.length - 1)
+    )
+      protocol();
+    const keys = new Set(Object.keys(q.criteria!));
+    for (const [key, value] of entries) {
+      if (!keys.has(key)) protocol();
+      probability(value);
+    }
   }
 }
 function indexScores<T>(criteria: readonly string[], values: Record<string, T>) {
@@ -96,11 +103,13 @@ function normalize(q: Question, a: any): RawAnswer {
     const reason = a.reason ?? a.refusal;
     return typeof reason === "string" ? { type: "refusal", reason } : { type: "refusal" };
   }
-  if (q.type === "noul") return { type: "noul", noul: clamp(a.noul) };
+  if (q.type === "noul") return { type: "noul", noul: probability(a.noul) };
   const values = a.probabilities ?? a.scores;
   if (!record(values)) protocol();
-  const probabilities = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, clamp(v)]));
-  const confidence = clamp(
+  const probabilities = Object.fromEntries(
+    Object.entries(values).map(([k, v]) => [k, probability(v)]),
+  );
+  const confidence = probability(
     a.confidence ?? Object.values(probabilities).reduce((max, v) => Math.max(max, v), 0),
   );
   if (q.type === "choice" && typeof a.choice === "string")

@@ -99,7 +99,11 @@ function extract(html: string) {
       } else if (ch === '"' || ch === "'") quote = ch;
       else if (ch === ">") break;
     }
-    if (!closing && (name === "script" || name === "style" || name === "noscript")) {
+    if (
+      !closing &&
+      html[i - 2] !== "/" &&
+      (name === "script" || name === "style" || name === "noscript")
+    ) {
       // Raw text may contain arbitrary '<' or quotes. Only its end tag changes state.
       const end = /<\/(script|style|noscript)\s*>/gi;
       end.lastIndex = i;
@@ -170,9 +174,13 @@ type Target = {
   number?: number;
 };
 function parse(value: string): Target {
+  // URL resolves dot segments and backslashes before exposing pathname.
+  const raw = /^https?:\/\/[^/?#\\]+\/([^/?#]+)\/([^/?#]+)/i.exec(value);
+  if (!raw) throw Error("invalid GitHub URL");
   const url = new URL(value);
   const [, owner, repo, kind, n] = url.pathname.split("/");
-  if (url.hostname !== "github.com" || !owner || !repo) throw Error("invalid GitHub URL");
+  if (url.hostname !== "github.com" || owner !== raw[1] || repo !== raw[2])
+    throw Error("invalid GitHub URL");
   if (kind === "issues" || kind === "pull")
     return { owner, repo, type: kind === "pull" ? "pull" : "issue", number: Number(n) };
   if (!kind || kind === "readme" || (kind === "blob" && /\/readme(?:\.\w+)?$/i.test(url.pathname)))
@@ -181,15 +189,34 @@ function parse(value: string): Target {
 }
 export function githubProvider(
   target: string | Target,
-  opts: Options & { apiBaseUrl?: string; token?: string } = {},
+  opts: Options & {
+    apiBaseUrl?: string;
+    token?: string;
+    includeComments?: boolean;
+    includeFiles?: boolean;
+  } = {},
 ) {
-  const { apiBaseUrl = "https://api.github.com", token = env("GITHUB_TOKEN"), ...config } = opts;
+  const {
+    apiBaseUrl = "https://api.github.com",
+    token = env("GITHUB_TOKEN"),
+    includeComments,
+    includeFiles,
+    ...config
+  } = opts;
   return defineProvider({
     name: "github",
     timeoutMs: 8000,
     ...config,
     async fetch(_input, { signal }) {
       const { owner, repo, type, number: n } = typeof target === "string" ? parse(target) : target;
+      for (const segment of [owner, repo])
+        if (
+          typeof segment !== "string" ||
+          segment === "." ||
+          segment === ".." ||
+          !/^[A-Za-z0-9._-]+$/.test(segment)
+        )
+          throw Error("invalid GitHub owner or repo");
       const numbered = type === "issue" || type === "pull";
       if (numbered && (!Number.isSafeInteger(n) || n! < 1)) throw Error("invalid GitHub number");
       const path = numbered
@@ -204,14 +231,9 @@ export function githubProvider(
         repo +
         "#" +
         (numbered ? (type === "issue" ? "issue-" : "pr-") + n : type);
-      const res = await fetch(
-        apiBaseUrl.replace(/\/+$/, "") +
-          "/repos/" +
-          encodeURIComponent(owner) +
-          "/" +
-          encodeURIComponent(repo) +
-          path,
-        {
+      const endpoint = apiBaseUrl.replace(/\/+$/, "") + "/repos/" + owner + "/" + repo + path;
+      async function get(suffix = "") {
+        const res = await fetch(endpoint + suffix, {
           signal,
           headers: {
             Accept: "application/vnd.github+json",
@@ -219,16 +241,51 @@ export function githubProvider(
             "User-Agent": "decision-context/0.1",
             ...(token ? { Authorization: "Bearer " + token } : {}),
           },
-        },
-      );
-      if (!res.ok) throw Error("GitHub HTTP " + res.status);
-      const data = await res.json();
-      const content =
-        type === "readme"
-          ? new TextDecoder().decode(Uint8Array.from(atob(data.content), (s) => s.charCodeAt(0)))
-          : numbered
-            ? [data.title, data.body].filter(Boolean).join("\n\n")
-            : sortedJSON(data, true);
+        });
+        if (!res.ok) throw Error("GitHub HTTP " + res.status);
+        return res.json();
+      }
+      const data = await get();
+      let content: string;
+      if (type === "readme") {
+        content = new TextDecoder().decode(
+          Uint8Array.from(atob(data.content), (s) => s.charCodeAt(0)),
+        );
+      } else if (type === "repo") {
+        const fields = [
+          data.language && "Language: " + data.language,
+          data.stargazers_count != null && "Stars: " + data.stargazers_count,
+          data.default_branch && "Default branch: " + data.default_branch,
+        ]
+          .filter(Boolean)
+          .join("\n");
+        content = ["# " + (data.full_name ?? owner + "/" + repo), data.description, fields]
+          .filter(Boolean)
+          .join("\n\n");
+      } else {
+        content = ["# " + data.title, data.body].filter(Boolean).join("\n\n");
+        if (type === "issue" && includeComments) {
+          const comments: { user?: { login: string }; body: string }[] = await get("/comments");
+          if (comments.length)
+            content +=
+              "\n\n## Comments\n\n" +
+              comments.map((c) => `- ${c.user?.login ?? "unknown"}: ${c.body}`).join("\n");
+        }
+        if (type === "pull" && includeFiles) {
+          const files: {
+            filename: string;
+            status: string;
+            additions: number;
+            deletions: number;
+          }[] = await get("/files");
+          if (files.length)
+            content +=
+              "\n\n## Files\n\n" +
+              files
+                .map((f) => `- ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})`)
+                .join("\n");
+        }
+      }
       return [{ id, content }];
     },
   });

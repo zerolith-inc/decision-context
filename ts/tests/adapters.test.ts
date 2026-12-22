@@ -22,7 +22,7 @@ const questions = {
 const answers = {
   team: { choice: "infra", scores: { billing: 0.1, infra: 0.9 } },
   sev: { score: 2, probabilities: { low: 0, mid: 0, high: 1 } },
-  urgent: { noul: 2 },
+  urgent: { noul: 1 },
 };
 for (const factory of [
   typesafeAdapter,
@@ -238,5 +238,41 @@ test("custom retry honors retryAfterMs then exponential delay", async () => {
     expect((await result).answers.q).toEqual({ type: "noul", noul: 1 });
   } finally {
     vi.useRealTimers();
+  }
+});
+const sparseChoice = {
+  type: "choice",
+  choice: "infra",
+  confidence: 1,
+  probabilities: { infra: 1 },
+};
+const sparseScore = { type: "score", score: 2, confidence: 1, probabilities: { 2: 1 } };
+test.each([
+  [questions.team, sparseChoice, true],
+  [questions.sev, sparseScore, true],
+  [questions.urgent, { type: "noul", noul: 2 }, false],
+  [questions.urgent, { type: "noul", noul: -1 }, false],
+  [questions.team, { ...sparseChoice, confidence: 1.1 }, false],
+  [questions.team, { ...sparseChoice, probabilities: {} }, false],
+  [questions.team, { ...sparseChoice, probabilities: { infra: -1, billing: 1 } }, false],
+  [questions.sev, { ...sparseScore, score: -1 }, false],
+  [questions.sev, { ...sparseScore, score: 2.1 }, false],
+  [questions.sev, { ...sparseScore, confidence: -1 }, false],
+  [questions.sev, { ...sparseScore, probabilities: { 3: 1 } }, false],
+  [questions.sev, { ...sparseScore, probabilities: { 2: 1.1 } }, false],
+  [questions.sev, { ...sparseScore, probabilities: {} }, false],
+] as const)("shared answer validation %#", async (q, answer, valid) => {
+  const result = { answers: { q: answer } };
+  vi.stubGlobal("fetch", async () =>
+    Response.json({ ...result, choices: [{ message: { content: JSON.stringify(result) } }] }),
+  );
+  for (const adapter of [
+    typesafeAdapter(),
+    openaiCompatAdapter(),
+    defineAdapter({ decide: vi.fn().mockResolvedValue(result) }),
+  ]) {
+    const output = adapter.decide({ state: "", questions: { q } });
+    if (valid) expect((await output).answers.q).toEqual(answer);
+    else await expect(output).rejects.toMatchObject({ name: "AdapterProtocolError" });
   }
 });

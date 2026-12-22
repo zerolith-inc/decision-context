@@ -163,3 +163,62 @@ test("HTML preserves comparisons, ignores quoted delimiters and decodes once", a
     "5 < 10 and 20 > 15\nhi\n© —–…€'😀&lt;",
   );
 });
+test.each(["script", "style", "noscript"])("self-closing %s preserves body text", async (tag) => {
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(
+        `<html><head><${tag} src="/app.js" /></head><body><p>Database primary is down</p></body></html>`,
+        { headers: { "Content-Type": "application/xhtml+xml" } },
+      ),
+  );
+  expect((await run(httpProvider("https://test")))[0].content).toBe("Database primary is down");
+});
+test("invalid GitHub segments never reach fetch", async () => {
+  const mock = vi.fn(async () => Response.json({}));
+  vi.stubGlobal("fetch", mock);
+  for (const segment of ["", ".", "..", "a/b", "a b", "%2e%2e", "a\\b"]) {
+    for (const [owner, repo] of [
+      [segment, "user"],
+      ["user", segment],
+    ]) {
+      await expect(run(githubProvider({ owner, repo, type: "repo" }))).rejects.toThrow(/GitHub/);
+      await expect(
+        run(githubProvider(`https://github.com/${owner}/${repo}/readme`)),
+      ).rejects.toThrow(/GitHub/);
+    }
+  }
+  expect(mock).not.toHaveBeenCalled();
+});
+test("GitHub renders repositories, discussions and changed files", async () => {
+  const responses: Record<string, unknown> = {
+    "": {
+      full_name: "a/b",
+      description: "Example",
+      language: "Go",
+      stargazers_count: 0,
+      default_branch: "main",
+    },
+    "/issues/1": { title: "Bug", body: "Details" },
+    "/issues/1/comments": [{ user: { login: "dev" }, body: "Confirmed" }],
+    "/pulls/2": { title: "Fix", body: "Patch" },
+    "/pulls/2/files": [{ filename: "main.go", status: "modified", additions: 2, deletions: 1 }],
+    "/readme": { content: "SGk=" },
+  };
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get("Accept")).toBe("application/vnd.github+json");
+    return Response.json(responses[url.slice("https://api.github.com/repos/a/b".length)]);
+  });
+  for (const [path, expected] of [
+    ["", "# a/b\n\nExample\n\nLanguage: Go\nStars: 0\nDefault branch: main"],
+    ["/issues/1", "# Bug\n\nDetails\n\n## Comments\n\n- dev: Confirmed"],
+    ["/pull/2", "# Fix\n\nPatch\n\n## Files\n\n- main.go (modified, +2/-1)"],
+    ["/readme", "Hi"],
+  ]) {
+    const url = "https://github.com/a/b" + path;
+    expect(
+      (await run(githubProvider(url, { includeComments: true, includeFiles: true })))[0].content,
+    ).toBe(expected);
+    expect((await run(githubProvider(url)))[0].content).toBe(expected.split("\n\n## ")[0]);
+  }
+});

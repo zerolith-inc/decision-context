@@ -8,7 +8,7 @@ function object(properties: Record<string, unknown>) {
   };
 }
 function schema(questions: Questions) {
-  const number = { type: "number" };
+  const number = { type: "number", minimum: 0, maximum: 1 };
   return object({
     answers: object(
       Object.fromEntries(
@@ -23,7 +23,7 @@ function schema(questions: Questions) {
               ? object({ noul: number })
               : q.type === "choice"
                 ? object({ choice: { type: "string", enum: keys }, probabilities })
-                : object({ score: number, probabilities });
+                : object({ score: { ...number, maximum: keys.length - 1 }, probabilities });
           return [name, { anyOf: [answer, object({ refusal: { type: "string" } })] }];
         }),
       ),

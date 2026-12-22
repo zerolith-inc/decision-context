@@ -4,6 +4,7 @@ import {
   packState,
   createDecisions,
   computeInputHash,
+  noul,
   replay,
   type ProviderConfig,
   type ContextChunk,
@@ -91,3 +92,11 @@ for (const c of [...fixture("routing").cases, ...fixture("escalation").cases])
     expect(m.warnings.map((w) => w.provider)).toEqual(e.warningProviders);
     expect(m.stage2LatencyMs !== null).toBe(e.escalated);
   });
+test("canonical hash replaces lone surrogates in values and keys", async () => {
+  expect(await computeInputHash("\uD800", { q: noul("\uDFFF") })).toBe(
+    "33b6da3fb614dff0393a6689dad60878c77dbd5d708612275523917eed895723",
+  );
+  expect(await computeInputHash("", { "\uD800": noul("🚀") })).toBe(
+    await computeInputHash("", { "�": noul("🚀") }),
+  );
+});

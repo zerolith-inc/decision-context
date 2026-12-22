@@ -1,6 +1,6 @@
 import type { DecisionTrace, Questions, Thresholds } from "./types.js";
 import { route, validateThresholds } from "./router.js";
-import { sortedJSON } from "./util.js";
+import { record, sortedJSON } from "./util.js";
 export function wireQuestions(questions: Questions): Questions {
   return Object.fromEntries(
     Object.entries(questions).map(([name, q]) => {
@@ -16,9 +16,18 @@ export function wireQuestions(questions: Questions): Questions {
     }),
   ) as Questions;
 }
+function wellFormed(value: unknown): unknown {
+  if (typeof value === "string") return value.toWellFormed();
+  if (Array.isArray(value)) return value.map(wellFormed);
+  if (record(value))
+    return Object.fromEntries(
+      Object.entries(value).map(([key, v]) => [key.toWellFormed(), wellFormed(v)]),
+    );
+  return value;
+}
 export async function computeInputHash(state: string, questions: Questions) {
   const bytes = new TextEncoder().encode(
-    sortedJSON({ questions: wireQuestions(questions), state }),
+    sortedJSON(wellFormed({ questions: wireQuestions(questions), state })),
   );
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
