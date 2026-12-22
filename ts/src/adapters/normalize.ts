@@ -14,6 +14,13 @@ function assertProbability(value: unknown): number {
   return value;
 }
 
+function clampUnitInterval(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    failProtocol("invalid probability value");
+  }
+  return Math.min(1, Math.max(0, value));
+}
+
 export function sanitizeText(value: string): string {
   return value
     .replace(/[\uD800-\uDFFF]/gu, "\uFFFD")
@@ -105,7 +112,7 @@ export function normalizeSystemOneAnswer(question: Question, raw: unknown): RawA
     return typeof reason === "string" ? { type: "refusal", reason } : { type: "refusal" };
   }
   if (question.type === "noul") {
-    return { type: "noul", noul: assertProbability(raw.noul) };
+    return { type: "noul", noul: clampUnitInterval(raw.noul) };
   }
   const source = raw.probabilities ?? raw.scores;
   if (!isPlainObject(source)) {

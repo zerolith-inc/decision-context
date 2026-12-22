@@ -1,4 +1,4 @@
-import { AdapterProtocolError, ValidationError } from "../errors.js";
+import { AdapterConfigError, AdapterProtocolError } from "../errors.js";
 import { isPlainObject } from "../schemas.js";
 import type { Adapter, AdapterResult } from "../types.js";
 import { wrapCheckedAdapter } from "./define.js";
@@ -25,6 +25,14 @@ export function readEnv(key: string): string | undefined {
   ];
 }
 
+function normalizeBaseUrl(baseUrl: string, suffix?: string): string {
+  let trimmed = baseUrl.replace(/\/+$/, "");
+  if (suffix && trimmed.endsWith(suffix)) {
+    trimmed = trimmed.slice(0, -suffix.length).replace(/\/+$/, "");
+  }
+  return trimmed;
+}
+
 export function normalizeEndpointUrl(baseUrl: string, suffix: string): string {
   const trimmed = baseUrl.replace(/\/+$/, "");
   return trimmed.endsWith(suffix) ? trimmed : trimmed + suffix;
@@ -35,14 +43,16 @@ export function resolveAuth(
   envKey: string | undefined,
   configuredBaseUrl: string,
   defaultBaseUrl: string,
+  suffix = "/v1/systemone",
 ): string | undefined {
   const apiKey = opts.apiKey ?? envKey;
   if (apiKey) return apiKey;
 
-  const isCustomBase = configuredBaseUrl.replace(/\/+$/, "") !== defaultBaseUrl.replace(/\/+$/, "");
+  const isCustomBase =
+    normalizeBaseUrl(configuredBaseUrl, suffix) !== normalizeBaseUrl(defaultBaseUrl, suffix);
   if (isCustomBase) return undefined;
 
-  throw new ValidationError("missing_api_key");
+  throw new AdapterConfigError("missing_api_key");
 }
 
 export function parseSystemOneResult(
@@ -72,9 +82,10 @@ export function parseSystemOneResult(
   };
 }
 
-export function systemOneAdapter(
+function buildSystemOneAdapter(
   config: SystemOneAdapterConfig,
-  opts: AdapterOptions = {},
+  opts: AdapterOptions,
+  requireApiKeyOnDefault: boolean,
 ): Adapter {
   return wrapCheckedAdapter({
     async decide(input, { signal } = {}) {
@@ -84,7 +95,9 @@ export function systemOneAdapter(
 
       const model = input.model ?? opts.model ?? envModel ?? config.defaultModel;
       const baseUrl = opts.baseUrl ?? envBaseUrl ?? config.baseUrl;
-      const apiKey = resolveAuth(opts, envApiKey, baseUrl, config.baseUrl);
+      const apiKey = requireApiKeyOnDefault
+        ? resolveAuth(opts, envApiKey, baseUrl, config.baseUrl, "/v1/systemone")
+        : (opts.apiKey ?? envApiKey) || undefined;
       const url = normalizeEndpointUrl(baseUrl, "/v1/systemone");
 
       const { data } = await postJson(
@@ -99,8 +112,15 @@ export function systemOneAdapter(
   });
 }
 
+export function systemOneAdapter(
+  config: SystemOneAdapterConfig,
+  opts: AdapterOptions = {},
+): Adapter {
+  return buildSystemOneAdapter(config, opts, false);
+}
+
 export function typesafeAdapter(opts: AdapterOptions = {}): Adapter {
-  return systemOneAdapter(
+  return buildSystemOneAdapter(
     {
       baseUrl: "https://api.typesafe.ai",
       defaultModel: "jev-latest",
@@ -109,39 +129,43 @@ export function typesafeAdapter(opts: AdapterOptions = {}): Adapter {
       envDefaultModel: "TYPESAFE_DEFAULT_MODEL",
     },
     opts,
+    true,
   );
 }
 
 export function vercelAdapter(opts: AdapterOptions = {}): Adapter {
   const apiKey =
     opts.apiKey ?? readEnv("AI_GATEWAY_API_KEY") ?? readEnv("VERCEL_AI_GATEWAY_API_KEY");
-  return systemOneAdapter(
+  return buildSystemOneAdapter(
     {
       baseUrl: "https://ai-gateway.vercel.sh/typesafe",
       defaultModel: "jev-latest",
     },
     { ...opts, apiKey },
+    true,
   );
 }
 
 export function openrouterAdapter(opts: AdapterOptions = {}): Adapter {
-  return systemOneAdapter(
+  return buildSystemOneAdapter(
     {
       baseUrl: "https://openrouter.ai/api",
       defaultModel: "typesafe/jev-latest",
       envApiKey: "OPENROUTER_API_KEY",
     },
     opts,
+    true,
   );
 }
 
 export function orcarouterAdapter(opts: AdapterOptions = {}): Adapter {
-  return systemOneAdapter(
+  return buildSystemOneAdapter(
     {
       baseUrl: "https://api.orcarouter.ai",
       defaultModel: "typesafe/jev-latest",
       envApiKey: "ORCAROUTER_API_KEY",
     },
     opts,
+    true,
   );
 }

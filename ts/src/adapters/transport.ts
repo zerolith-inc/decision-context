@@ -1,9 +1,32 @@
 import ky from "ky";
-import { AdapterError } from "../errors.js";
-import { isRetryableStatus, parseRetryAfterMs, runWithRetry, type RetryOptions } from "./retry.js";
+import {
+  AdapterConfigError,
+  AdapterError,
+  AdapterProtocolError,
+  ValidationError,
+} from "../errors.js";
+import { ERROR_BODY_MAX_BYTES, extractErrorDetail, readBodyPrefix } from "./error-body.js";
+import {
+  cancellable,
+  isRetryableStatus,
+  parseRetryAfterMs,
+  runWithRetry,
+  type RetryOptions,
+} from "./retry.js";
 
 const DEFAULT_TIMEOUT_MS = 10000;
-const ERROR_BODY_MAX_BYTES = 4096;
+
+const RETRYABLE_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
 
 export interface TransportOptions extends RetryOptions {
   fetch?: typeof globalThis.fetch;
@@ -15,88 +38,43 @@ export interface JsonResponse {
   rawText: string;
 }
 
-export async function readBodyPrefix(
-  body: ReadableStream<Uint8Array> | null,
-  maxBytes = ERROR_BODY_MAX_BYTES,
-): Promise<string> {
-  const reader = body?.getReader();
-  if (!reader) return "";
-
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
-  while (total < maxBytes) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const slice = value.subarray(0, maxBytes - total);
-    chunks.push(slice);
-    total += slice.length;
-  }
-
-  if (total === maxBytes) {
-    void reader.cancel().catch(() => {});
-  }
-
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.length;
-  }
-
-  // stream: true drops any incomplete trailing UTF-8 byte sequence safely.
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged, { stream: true });
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function extractErrorDetail(rawText: string): string {
-  const trimmed = rawText.trim();
-  if (!trimmed) return "";
-
-  try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      const nestedError = obj.error as Record<string, unknown> | undefined;
-      const errors = Array.isArray(obj.errors) ? obj.errors : undefined;
-      const firstError = errors?.[0] as Record<string, unknown> | undefined;
-      return (
-        nonEmptyString(nestedError?.message) ??
-        nonEmptyString(firstError?.message) ??
-        nonEmptyString(obj.message) ??
-        nonEmptyString(obj.detail) ??
-        trimmed
-      );
-    }
-  } catch {
-    // Plain text upstream error body.
-  }
-
-  return trimmed;
+function isRetryableErrorCode(error: Error): boolean {
+  const direct = (error as { code?: unknown }).code;
+  const cause = (error as { cause?: unknown }).cause;
+  const code =
+    typeof direct === "string"
+      ? direct
+      : typeof cause === "object" &&
+          cause !== null &&
+          typeof (cause as { code?: unknown }).code === "string"
+        ? (cause as { code: string }).code
+        : undefined;
+  return !!code && (RETRYABLE_ERROR_CODES.has(code) || code.startsWith("UND_ERR_"));
 }
 
 function classifyTransportError(error: unknown) {
   if (error instanceof AdapterError) {
-    return {
-      retryable: isRetryableStatus(error.status),
-      retryAfterMs: error.retryAfterMs,
-    };
+    return { retryable: isRetryableStatus(error.status), retryAfterMs: error.retryAfterMs };
   }
-  if (error instanceof SyntaxError) {
+  if (
+    error instanceof ValidationError ||
+    error instanceof AdapterConfigError ||
+    error instanceof AdapterProtocolError ||
+    error instanceof SyntaxError
+  ) {
     return { retryable: false };
   }
-  if (error instanceof Error && (error.name === "TimeoutError" || error.name === "NetworkError")) {
-    return { retryable: true };
+  if (error instanceof Error) {
+    if (error.name === "AbortError") return { retryable: false };
+    if (
+      error.name === "TimeoutError" ||
+      error.name === "NetworkError" ||
+      isRetryableErrorCode(error)
+    ) {
+      return { retryable: true };
+    }
   }
-  if (error instanceof TypeError) {
-    return { retryable: true };
-  }
-  return { retryable: false };
+  return { retryable: error instanceof TypeError };
 }
 
 export function postJson(
@@ -110,38 +88,51 @@ export function postJson(
     "Content-Type": "application/json",
     ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
   };
-
   return runWithRetry(
     async (_attempt, outerSignal) => {
-      // Disable ky's built-in throwHttpErrors so error bodies are streamed up to 4 KiB safely.
-      const response = await ky.post(url, {
-        headers,
-        json: payload,
-        retry: 0,
-        throwHttpErrors: false,
-        timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        signal: outerSignal,
-        fetch: options.fetch ?? globalThis.fetch,
-      });
-
-      if (!response.ok) {
-        const body = await readBodyPrefix(response.body, ERROR_BODY_MAX_BYTES).catch(() => "");
-        const detail = extractErrorDetail(body);
-        const status = response.status;
-        const retryAfterMs = parseRetryAfterMs(response.headers, options.maxRetryAfterMs);
-        throw new AdapterError(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`, {
-          status,
-          body,
-          retryAfterMs,
+      const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      const attemptSignal = AbortSignal.any([outerSignal, timeoutSignal]);
+      try {
+        // Disable ky's throwHttpErrors and internal timeout so attemptSignal guards headers and body.
+        const response = await cancellable(attemptSignal, () =>
+          ky.post(url, {
+            headers,
+            json: payload,
+            retry: 0,
+            throwHttpErrors: false,
+            timeout: false,
+            signal: attemptSignal,
+            fetch: options.fetch ?? globalThis.fetch,
+          }),
+        );
+        if (!response.ok) {
+          const body = await readBodyPrefix(
+            response.body,
+            ERROR_BODY_MAX_BYTES,
+            attemptSignal,
+          ).catch((error) => {
+            if (attemptSignal.aborted) throw error;
+            return "";
+          });
+          const detail = extractErrorDetail(body);
+          const status = response.status;
+          const retryAfterMs = parseRetryAfterMs(response.headers, options.maxRetryAfterMs);
+          throw new AdapterError(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`, {
+            status,
+            body,
+            retryAfterMs,
+          });
+        }
+        const rawText = await cancellable(attemptSignal, () => response.text()).catch((error) => {
+          if (attemptSignal.aborted) void response.body?.cancel().catch(() => {});
+          throw error;
         });
+        return { status: response.status, data: JSON.parse(rawText) as unknown, rawText };
+      } catch (error) {
+        if (outerSignal.aborted) throw outerSignal.reason;
+        if (timeoutSignal.aborted) throw timeoutSignal.reason;
+        throw error;
       }
-
-      const rawText = await response.text();
-      return {
-        status: response.status,
-        data: JSON.parse(rawText) as unknown,
-        rawText,
-      };
     },
     options,
     signal,

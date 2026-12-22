@@ -1,4 +1,9 @@
-import { AdapterError, AdapterProtocolError, ValidationError } from "./errors.js";
+import {
+  AdapterConfigError,
+  AdapterError,
+  AdapterProtocolError,
+  ValidationError,
+} from "./errors.js";
 import { isPlainObject } from "./schemas.js";
 import type { DecisionRequest, Questions } from "./types.js";
 
@@ -43,6 +48,9 @@ async function readBytesUpTo(
 }
 
 function describeUpstreamError(error: unknown): string {
+  if (error instanceof AdapterConfigError) {
+    return "Upstream adapter is misconfigured";
+  }
   if (error instanceof AdapterError) {
     return `Upstream adapter failed (HTTP ${error.status})`;
   }

@@ -1,5 +1,18 @@
-import { test, expect } from "vitest";
-import { AdapterError, createDecisions, noul, type Provider } from "../src/index.js";
+import { test, expect, vi, afterEach } from "vitest";
+import {
+  AdapterConfigError,
+  AdapterError,
+  ValidationError,
+  cloudflareAdapter,
+  createDecisions,
+  noul,
+  typesafeAdapter,
+  type Provider,
+} from "../src/index.js";
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 const send = (body: unknown, providers: Provider[] = [], path = "/v1/decisions", method = "POST") =>
   createDecisions({
@@ -107,4 +120,94 @@ test("invalid chunk metadata is a validation error", async () => {
     const res = await send({ ...valid, chunks: [{ ...valid.chunks[0], metadata }] });
     await expectErrorResponse(res, 422, "validation_error");
   }
+});
+
+test("missing adapter apiKey/accountId returns HTTP 502 upstream_error, not 422", async () => {
+  vi.stubEnv("TYPESAFE_API_KEY", "");
+  vi.stubEnv("CLOUDFLARE_API_TOKEN", "");
+  vi.stubEnv("CLOUDFLARE_ACCOUNT_ID", "");
+
+  for (const adapter of [
+    typesafeAdapter(),
+    cloudflareAdapter({ apiKey: "k" }),
+    {
+      async decide() {
+        throw new AdapterConfigError("missing_api_key");
+      },
+    },
+  ]) {
+    const res = await createDecisions({ adapter }).toFetchHandler()(
+      new Request("https://test/v1/decisions", {
+        method: "POST",
+        body: JSON.stringify(valid),
+      }),
+    );
+    await expectErrorResponse(res, 502, "upstream_error");
+  }
+});
+
+test("__proto__ question key is preserved and invalid request-level thresholds fail even with question override", async () => {
+  const seenKeys: string[][] = [];
+  const handler = createDecisions({
+    adapter: {
+      async decide({ questions }) {
+        seenKeys.push(Object.keys(questions));
+        return {
+          model: "x",
+          calibrated: true,
+          answers: Object.fromEntries(
+            Object.keys(questions).map((k) => [k, { type: "noul" as const, noul: 0.9 }]),
+          ),
+        };
+      },
+    },
+  }).toFetchHandler();
+
+  const protoRes = await handler(
+    new Request("https://test/v1/decisions", {
+      method: "POST",
+      body: '{"questions":{"__proto__":{"type":"noul","instructions":"ok?"}}}',
+    }),
+  );
+  expect(protoRes.status).toBe(200);
+  expect(seenKeys).toEqual([["__proto__"]]);
+  const protoBody = await protoRes.json();
+  expect(Object.hasOwn(protoBody.answers, "__proto__")).toBe(true);
+  expect(protoBody.answers["__proto__"].status).toBe("accepted");
+
+  for (const thresholds of [
+    { accept: "0.9" },
+    { accept: 1.5 },
+    { reject: -0.1 },
+    { accept: null },
+  ]) {
+    const res = await handler(
+      new Request("https://test/v1/decisions", {
+        method: "POST",
+        body: JSON.stringify({
+          questions: { q: { type: "noul", instructions: "ok?", thresholds: { accept: 0.8 } } },
+          thresholds,
+        }),
+      }),
+    );
+    await expectErrorResponse(res, 422, "validation_error");
+  }
+
+  const engine = createDecisions({
+    adapter: {
+      async decide() {
+        return {
+          model: "x",
+          calibrated: true,
+          answers: { q: { type: "noul" as const, noul: 0.9 } },
+        };
+      },
+    },
+  });
+  await expect(
+    engine.decide({
+      questions: { q: { type: "noul", instructions: "ok?", thresholds: { accept: 0.8 } } },
+      thresholds: { accept: Number.NaN },
+    }),
+  ).rejects.toThrow(ValidationError);
 });

@@ -1,6 +1,7 @@
 import { test, expect } from "vitest";
 import { runInNewContext } from "node:vm";
 import {
+  ValidationError,
   inlineProvider,
   defineProvider,
   createDecisions,
@@ -113,4 +114,13 @@ test("packer accepts cross-realm plain metadata", () => {
     { name: "inline", chunks: [{ id: "c1", content: "ok", metadata: crossRealmMeta }] },
   ]);
   expect(packed.state).toContain("source: vm\nok");
+});
+
+test("packState throws ValidationError(invalid_chunk) on invalid chunk", () => {
+  expect(() => packState([{ name: "inline", chunks: [{ id: " ", content: "x" }] }])).toThrow(
+    ValidationError,
+  );
+  expect(() => packState([{ name: "inline", chunks: [{ id: " ", content: "x" }] }])).toThrow(
+    "invalid_chunk",
+  );
 });

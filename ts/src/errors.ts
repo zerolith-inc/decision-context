@@ -2,6 +2,10 @@ export class ValidationError extends Error {
   override name = "ValidationError";
 }
 
+export class AdapterConfigError extends Error {
+  override name = "AdapterConfigError";
+}
+
 export class AdapterProtocolError extends Error {
   override name = "AdapterProtocolError";
 }

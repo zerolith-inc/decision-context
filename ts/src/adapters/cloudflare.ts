@@ -1,4 +1,4 @@
-import { AdapterError, AdapterProtocolError, ValidationError } from "../errors.js";
+import { AdapterConfigError, AdapterError, AdapterProtocolError } from "../errors.js";
 import { isPlainObject } from "../schemas.js";
 import type { Adapter } from "../types.js";
 import { wrapCheckedAdapter } from "./define.js";
@@ -9,6 +9,7 @@ import {
   resolveAuth,
   type AdapterOptions,
 } from "./system-one.js";
+import { ERROR_BODY_MAX_BYTES, truncateUtf8Bytes } from "./error-body.js";
 import { postJson } from "./transport.js";
 
 const DEFAULT_BASE_URL = "https://api.cloudflare.com/client/v4";
@@ -37,12 +38,18 @@ export function cloudflareAdapter(opts: CloudflareAdapterOptions = {}): Adapter 
     async decide(input, { signal } = {}) {
       const accountId = (opts.accountId ?? readEnv("CLOUDFLARE_ACCOUNT_ID"))?.trim();
       if (!accountId) {
-        throw new ValidationError("missing_account_id");
+        throw new AdapterConfigError("missing_account_id");
       }
 
       const model = input.model ?? opts.model ?? DEFAULT_MODEL;
       const baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
-      const apiKey = resolveAuth(opts, readEnv("CLOUDFLARE_API_TOKEN"), baseUrl, DEFAULT_BASE_URL);
+      const apiKey = resolveAuth(
+        opts,
+        readEnv("CLOUDFLARE_API_TOKEN"),
+        baseUrl,
+        DEFAULT_BASE_URL,
+        "",
+      );
       // Encode accountId while preserving "/" separators in the Cloudflare model identifier.
       const suffix = `/accounts/${encodeURIComponent(accountId)}/ai/run/${model}`;
       const url = normalizeEndpointUrl(baseUrl, suffix);
@@ -62,7 +69,7 @@ export function cloudflareAdapter(opts: CloudflareAdapterOptions = {}): Adapter 
       if (data.success === false) {
         throw new AdapterError(formatCloudflareErrors(data.errors), {
           status,
-          body: rawText.slice(0, 4096),
+          body: truncateUtf8Bytes(rawText, ERROR_BODY_MAX_BYTES),
         });
       }
 

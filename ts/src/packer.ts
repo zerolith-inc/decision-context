@@ -60,7 +60,7 @@ export function packState(sources: Source[], maxChars = 24000) {
 
   for (const { chunk, name } of ordered) {
     if (!ContextChunkSchema.safeParse(chunk).success) {
-      throw new Error("invalid_chunk");
+      throw new ValidationError("invalid_chunk");
     }
     if (seen.has(chunk.id)) continue;
     seen.add(chunk.id);

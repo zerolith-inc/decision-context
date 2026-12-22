@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Thresholds } from "./types.js";
+import type { Questions, Thresholds } from "./types.js";
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -23,10 +23,15 @@ export const ContextChunkSchema = z.object({
   priority: Int32Schema.nullish(),
 });
 
-export const ThresholdsOverrideSchema = z.custom<Partial<Thresholds>>(
-  (val) => isPlainObject(val),
-  "thresholds must be a plain object",
-);
+export const ThresholdsOverrideSchema = z.custom<Partial<Thresholds>>((val) => {
+  if (!isPlainObject(val)) return false;
+  for (const key of ["accept", "reject"] as const) {
+    if (Object.hasOwn(val, key) && val[key] !== undefined) {
+      if (!ProbabilitySchema.safeParse(val[key]).success) return false;
+    }
+  }
+  return true;
+}, "thresholds must be a plain object with finite accept/reject in [0, 1]");
 
 export const ThresholdsSchema = z
   .object({
@@ -98,10 +103,29 @@ export const QuestionSchema = z.discriminatedUnion("type", [
   ScoreQuestionSchema,
 ]);
 
-export const QuestionsSchema = z.record(z.string().min(1), QuestionSchema).refine((qs) => {
-  const count = Object.keys(qs).length;
-  return count >= 1 && count <= 100;
-}, "questions batch size must be between 1 and 100");
+export const QuestionsSchema = z.custom<Questions>().superRefine((val, ctx) => {
+  if (!isPlainObject(val)) {
+    ctx.addIssue({ code: "custom", message: "questions must be a plain object" });
+    return;
+  }
+  const entries = Object.entries(val);
+  if (entries.length < 1 || entries.length > 100) {
+    ctx.addIssue({ code: "custom", message: "questions batch size must be between 1 and 100" });
+    return;
+  }
+  for (const [key, question] of entries) {
+    if (key.length < 1) {
+      ctx.addIssue({ code: "custom", path: [key], message: "question key must be non-empty" });
+      continue;
+    }
+    const parsed = QuestionSchema.safeParse(question);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({ ...issue, path: [key, ...issue.path] });
+      }
+    }
+  }
+});
 
 export const RefusalAnswerSchema = z.object({
   type: z.literal("refusal"),

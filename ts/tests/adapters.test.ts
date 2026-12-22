@@ -1,5 +1,6 @@
 import { afterEach, test, expect, vi, expectTypeOf } from "vitest";
 import {
+  AdapterConfigError,
   AdapterError,
   ValidationError,
   choice,
@@ -122,15 +123,49 @@ test("default public endpoints require apiKey and cloudflare requires accountId"
   vi.stubEnv("CLOUDFLARE_ACCOUNT_ID", "");
   vi.stubEnv("OPENROUTER_API_KEY", "");
 
-  await expect(typesafeAdapter().decide(simpleInput)).rejects.toThrow(ValidationError);
+  await expect(typesafeAdapter().decide(simpleInput)).rejects.toThrow(AdapterConfigError);
   await expect(typesafeAdapter().decide(simpleInput)).rejects.toThrow("missing_api_key");
-  await expect(openrouterAdapter().decide(simpleInput)).rejects.toThrow("missing_api_key");
+  await expect(
+    typesafeAdapter({ baseUrl: "https://api.typesafe.ai/v1/systemone" }).decide(simpleInput),
+  ).rejects.toThrow(AdapterConfigError);
+  await expect(
+    typesafeAdapter({ baseUrl: "https://api.typesafe.ai/v1/systemone/" }).decide(simpleInput),
+  ).rejects.toThrow("missing_api_key");
+  await expect(
+    vercelAdapter({ baseUrl: "https://ai-gateway.vercel.sh/typesafe/v1/systemone/" }).decide(
+      simpleInput,
+    ),
+  ).rejects.toThrow("missing_api_key");
+  await expect(
+    openrouterAdapter({ baseUrl: "https://openrouter.ai/api/v1/systemone" }).decide(simpleInput),
+  ).rejects.toThrow("missing_api_key");
+  await expect(
+    orcarouterAdapter({ baseUrl: "https://api.orcarouter.ai/v1/systemone/" }).decide(simpleInput),
+  ).rejects.toThrow("missing_api_key");
+  await expect(cloudflareAdapter({ apiKey: "k" }).decide(simpleInput)).rejects.toThrow(
+    AdapterConfigError,
+  );
   await expect(cloudflareAdapter({ apiKey: "k" }).decide(simpleInput)).rejects.toThrow(
     "missing_account_id",
   );
   await expect(cloudflareAdapter({ accountId: "acc" }).decide(simpleInput)).rejects.toThrow(
     "missing_api_key",
   );
+});
+
+test("direct systemOneAdapter allows omitted apiKey even when baseUrl matches config.baseUrl", async () => {
+  const customFetch = vi.fn<typeof fetch>(async () =>
+    Response.json({ answers: { q: { noul: 0.4 } } }),
+  );
+  const adapter = systemOneAdapter(
+    { baseUrl: "http://localhost:8080", defaultModel: "local-jev" },
+    { fetch: customFetch },
+  );
+  const result = await adapter.decide(simpleInput);
+  expect(result.answers.q).toEqual({ type: "noul", noul: 0.4 });
+  const request = customFetch.mock.calls[0][0] as Request;
+  expect(request.url).toBe("http://localhost:8080/v1/systemone");
+  expect(request.headers.get("authorization")).toBeNull();
 });
 
 test("upstream error bodies are extracted up to 4 KiB UTF-8 safely into AdapterError", async () => {
@@ -228,6 +263,27 @@ test("cloudflare success:false throws AdapterError joining error messages", asyn
   expect(caught.name).toBe("AdapterError");
   expect(caught.status).toBe(200);
   expect(caught.message).toBe("Invalid account; Quota exceeded");
+
+  // Truncate UTF-8 emoji bodies at 4096 bytes without splitting surrogate pairs.
+  const emojiBody = "a" + "🚀".repeat(1500);
+  const emojiFetch = vi.fn<typeof fetch>(async () =>
+    Response.json({
+      success: false,
+      errors: [{ message: emojiBody }],
+    }),
+  );
+  const emojiErr = await cloudflareAdapter({
+    apiKey: "k",
+    accountId: "acc",
+    maxRetries: 0,
+    fetch: emojiFetch,
+  })
+    .decide(simpleInput)
+    .catch((err) => err);
+  expect(emojiErr).toBeInstanceOf(AdapterError);
+  expect(Buffer.byteLength(emojiErr.body, "utf8")).toBeLessThanOrEqual(4096);
+  expect(emojiErr.body.isWellFormed()).toBe(true);
+  expect(emojiErr.body).not.toContain("\uFFFD");
 });
 
 test("usage normalization supports camelCase, snake_case, and OpenAI prompt/completion tokens", async () => {
@@ -343,6 +399,99 @@ test("timeout and caller cancellation", async () => {
     name: "AbortError",
   });
   expect(mock).toHaveBeenCalledTimes(1);
+});
+
+test("slow response body times out per attempt and retries", async () => {
+  let calls = 0;
+  const mock = vi.fn<typeof fetch>(async () => {
+    calls++;
+    if (calls === 1) {
+      const stalled = new ReadableStream<Uint8Array>({
+        start() {
+          // Headers arrive immediately; body never finishes.
+        },
+      });
+      return new Response(stalled, { status: 200 });
+    }
+    return Response.json({ answers: { q: { noul: 0.75 } } });
+  });
+  const adapter = typesafeAdapter({
+    apiKey: "x",
+    timeoutMs: 25,
+    maxRetries: 1,
+    backoffInitialMs: 5,
+    backoffJitter: 0,
+    fetch: mock,
+  });
+  const result = await adapter.decide(simpleInput);
+  expect(result.answers.q).toEqual({ type: "noul", noul: 0.75 });
+  expect(mock).toHaveBeenCalledTimes(2);
+});
+
+test("slow error response body times out and retries", async () => {
+  let calls = 0;
+  const mock = vi.fn<typeof fetch>(async () => {
+    calls++;
+    if (calls === 1) {
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }), { status: 500 });
+    }
+    return Response.json({ answers: { q: { noul: 0.6 } } });
+  });
+  const adapter = typesafeAdapter({
+    apiKey: "x",
+    timeoutMs: 25,
+    maxRetries: 1,
+    backoffInitialMs: 5,
+    backoffJitter: 0,
+    fetch: mock,
+  });
+  const result = await adapter.decide(simpleInput);
+  expect(result.answers.q).toEqual({ type: "noul", noul: 0.6 });
+  expect(mock).toHaveBeenCalledTimes(2);
+});
+
+test("transient socket errors retry while config/validation/syntax/abort errors do not", async () => {
+  for (const err of [
+    Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+    Object.assign(new Error("connect failed"), { code: "ETIMEDOUT" }),
+    Object.assign(new Error("fetch failed"), { cause: { code: "UND_ERR_SOCKET" } }),
+  ]) {
+    let calls = 0;
+    const mock = vi.fn<typeof fetch>(async () => {
+      calls++;
+      if (calls === 1) throw err;
+      return Response.json({ answers: { q: { noul: 0.5 } } });
+    });
+    const adapter = typesafeAdapter({
+      apiKey: "x",
+      maxRetries: 1,
+      backoffInitialMs: 1,
+      backoffJitter: 0,
+      fetch: mock,
+    });
+    const res = await adapter.decide(simpleInput);
+    expect(res.answers.q).toEqual({ type: "noul", noul: 0.5 });
+    expect(calls).toBe(2);
+  }
+
+  for (const nonRetryable of [
+    new ValidationError("bad"),
+    new AdapterConfigError("missing_api_key"),
+    new SyntaxError("bad json"),
+    new DOMException("aborted", "AbortError"),
+  ]) {
+    const mock = vi.fn<typeof fetch>(async () => {
+      throw nonRetryable;
+    });
+    const adapter = typesafeAdapter({
+      apiKey: "x",
+      maxRetries: 2,
+      backoffInitialMs: 1,
+      fetch: mock,
+    });
+    await expect(adapter.decide(simpleInput)).rejects.toBe(nonRetryable);
+    expect(mock).toHaveBeenCalledTimes(1);
+  }
 });
 
 test("caller cancellation interrupts retry backoff", async () => {
@@ -526,8 +675,6 @@ const sparseScore = { type: "score", score: 2, confidence: 1, probabilities: { 2
 test.each([
   [questions.team, sparseChoice, true],
   [questions.sev, sparseScore, true],
-  [questions.urgent, { type: "noul", noul: 2 }, false],
-  [questions.urgent, { type: "noul", noul: -1 }, false],
   [questions.team, { ...sparseChoice, confidence: 1.1 }, false],
   [questions.team, { ...sparseChoice, probabilities: {} }, false],
   [questions.team, { ...sparseChoice, probabilities: { infra: -1, billing: 1 } }, false],
@@ -547,6 +694,52 @@ test.each([
     const output = adapter.decide({ state: "", questions: { q } });
     if (valid) expect((await output).answers.q).toEqual(answer);
     else await expect(output).rejects.toMatchObject({ name: "AdapterProtocolError" });
+  }
+});
+
+test("System One clamps finite noul values to [0, 1] and rejects non-finite/non-number values", async () => {
+  for (const [input, expected] of [
+    [1.0001, 1],
+    [-0.0001, 0],
+    [2, 1],
+    [-1, 0],
+  ] as const) {
+    const mockFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({ answers: { q: { type: "noul", noul: input } } }),
+    );
+    const systemOne = typesafeAdapter({ apiKey: "k", fetch: mockFetch });
+    expect((await systemOne.decide(simpleInput)).answers.q).toEqual({
+      type: "noul",
+      noul: expected,
+    });
+
+    const custom = defineAdapter({
+      decide: vi.fn().mockResolvedValue({
+        model: "m",
+        calibrated: true,
+        answers: { q: { type: "noul", noul: input } },
+      }),
+    });
+    await expect(custom.decide(simpleInput)).rejects.toMatchObject({
+      name: "AdapterProtocolError",
+    });
+  }
+
+  for (const bad of ["0.5", null]) {
+    const mockFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({ answers: { q: { type: "noul", noul: bad } } }),
+    );
+    const systemOne = typesafeAdapter({ apiKey: "k", fetch: mockFetch });
+    await expect(systemOne.decide(simpleInput)).rejects.toMatchObject({
+      name: "AdapterProtocolError",
+    });
+  }
+
+  const { normalizeSystemOneAnswer } = await import("../src/adapters/normalize.js");
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "0.5", null]) {
+    expect(() => normalizeSystemOneAnswer(noul("ok?"), { type: "noul", noul: bad })).toThrow(
+      "invalid probability value",
+    );
   }
 });
 
