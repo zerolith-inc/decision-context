@@ -1,133 +1,140 @@
-import { cancellable, record } from "../util.js";
-export interface RetryOptions {
-  timeoutMs?: number;
-  maxRetries?: number;
-  backoffInitialMs?: number;
-  backoffMaxMs?: number;
-  backoffJitter?: number;
-  maxRetryAfterMs?: number;
+import ky from "ky";
+import {
+  AdapterConfigError,
+  AdapterError,
+  AdapterProtocolError,
+  ValidationError,
+} from "../errors.js";
+import { ERROR_BODY_MAX_BYTES, extractErrorDetail, readBodyPrefix } from "./error-body.js";
+import {
+  cancellable,
+  isRetryableStatus,
+  parseRetryAfterMs,
+  runWithRetry,
+  type RetryOptions,
+} from "./retry.js";
+
+const DEFAULT_TIMEOUT_MS = 10000;
+
+const RETRYABLE_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+export interface TransportOptions extends RetryOptions {
+  fetch?: typeof globalThis.fetch;
 }
-function delay(
-  headers: Headers | undefined,
-  attempt: number,
-  options: RetryOptions,
-  retryAfterMs?: number,
-) {
-  const {
-    backoffInitialMs = 500,
-    backoffMaxMs = 5000,
-    backoffJitter = 0.25,
-    maxRetryAfterMs = 60000,
-  } = options;
-  const valid = (n: number) => Number.isFinite(n) && n >= 0 && n <= maxRetryAfterMs;
-  if (retryAfterMs !== undefined && valid(retryAfterMs)) return retryAfterMs;
-  const ms = headers?.get("retry-after-ms")?.trim();
-  if (ms && valid(Number(ms))) return Number(ms);
-  const retry = headers?.get("retry-after")?.trim();
-  if (retry) {
-    const n = Number.isNaN(Number(retry)) ? Date.parse(retry) - Date.now() : Number(retry) * 1000;
-    if (valid(n)) return n;
+
+export interface JsonResponse {
+  status: number;
+  data: unknown;
+  rawText: string;
+}
+
+function isRetryableErrorCode(error: Error): boolean {
+  const direct = (error as { code?: unknown }).code;
+  const cause = (error as { cause?: unknown }).cause;
+  const code =
+    typeof direct === "string"
+      ? direct
+      : typeof cause === "object" &&
+          cause !== null &&
+          typeof (cause as { code?: unknown }).code === "string"
+        ? (cause as { code: string }).code
+        : undefined;
+  return !!code && (RETRYABLE_ERROR_CODES.has(code) || code.startsWith("UND_ERR_"));
+}
+
+function classifyTransportError(error: unknown) {
+  if (error instanceof AdapterError) {
+    return { retryable: isRetryableStatus(error.status), retryAfterMs: error.retryAfterMs };
   }
-  return Math.round(
-    Math.min(backoffInitialMs * 2 ** attempt, backoffMaxMs) * (1 - Math.random() * backoffJitter),
-  );
-}
-async function sleep(signal: AbortSignal, wait: number) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await cancellable(
-      signal,
-      () =>
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, wait);
-        }),
-    );
-  } finally {
-    clearTimeout(timer);
+  if (
+    error instanceof ValidationError ||
+    error instanceof AdapterConfigError ||
+    error instanceof AdapterProtocolError ||
+    error instanceof SyntaxError
+  ) {
+    return { retryable: false };
   }
-}
-function retryable(status: number) {
-  return status === 408 || status === 429 || (status >= 500 && status < 600);
-}
-function headerGetter(value: unknown): Headers | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  if (typeof (value as Headers).get === "function") return value as Headers;
-  if (record(value)) {
-    const entries = Object.entries(value).filter(
-      (entry): entry is [string, string] => typeof entry[1] === "string",
-    );
-    if (entries.length) return new Headers(entries);
-  }
-  return undefined;
-}
-export async function retryAdapter<T>(
-  run: () => Promise<T>,
-  options: RetryOptions,
-  signal: AbortSignal = new AbortController().signal,
-) {
-  for (let i = 0; ; i++) {
-    try {
-      return await cancellable(signal, run);
-    } catch (error) {
-      signal.throwIfAborted();
-      if (
-        i >= (options.maxRetries ?? 2) ||
-        !record(error) ||
-        !(typeof error.status === "number" ? retryable(error.status) : error.retryable === true)
-      )
-        throw error;
-      await sleep(
-        signal,
-        delay(
-          headerGetter(error.headers),
-          i,
-          options,
-          typeof error.retryAfterMs === "number" ? error.retryAfterMs : undefined,
-        ),
-      );
+  if (error instanceof Error) {
+    if (error.name === "AbortError") return { retryable: false };
+    if (
+      error.name === "TimeoutError" ||
+      error.name === "NetworkError" ||
+      isRetryableErrorCode(error)
+    ) {
+      return { retryable: true };
     }
   }
+  return { retryable: error instanceof TypeError };
 }
-export async function post(
+
+export function postJson(
   url: string,
-  key: string | undefined,
+  apiKey: string | undefined,
   payload: unknown,
-  options: RetryOptions,
+  options: TransportOptions,
   signal: AbortSignal = new AbortController().signal,
-) {
-  const init = {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...(key ? { Authorization: "Bearer " + key } : {}),
-    },
-    body: JSON.stringify(payload),
+): Promise<JsonResponse> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
   };
-  for (let i = 0; ; i++) {
-    signal.throwIfAborted();
-    const attempt = AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 10000)]);
-    let response: Response | undefined;
-    try {
-      const text = await cancellable(attempt, async () => {
-        response = await fetch(url, { ...init, signal: attempt });
+  return runWithRetry(
+    async (_attempt, outerSignal) => {
+      const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      const attemptSignal = AbortSignal.any([outerSignal, timeoutSignal]);
+      try {
+        // Disable ky's throwHttpErrors and internal timeout so attemptSignal guards headers and body.
+        const response = await cancellable(attemptSignal, () =>
+          ky.post(url, {
+            headers,
+            json: payload,
+            retry: 0,
+            throwHttpErrors: false,
+            timeout: false,
+            signal: attemptSignal,
+            fetch: options.fetch ?? globalThis.fetch,
+          }),
+        );
         if (!response.ok) {
-          void response.body?.cancel().catch(() => {});
-          throw Error("HTTP " + response.status);
+          const body = await readBodyPrefix(
+            response.body,
+            ERROR_BODY_MAX_BYTES,
+            attemptSignal,
+          ).catch(() => "");
+          if (outerSignal.aborted) throw outerSignal.reason;
+          const detail = extractErrorDetail(body);
+          const status = response.status;
+          const retryAfterMs = parseRetryAfterMs(response.headers, options.maxRetryAfterMs);
+          throw new AdapterError(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`, {
+            status,
+            body,
+            retryAfterMs,
+          });
         }
-        return response.text();
-      });
-      return JSON.parse(text);
-    } catch (error) {
-      signal.throwIfAborted();
-      const status = response?.status;
-      if (
-        i >= (options.maxRetries ?? 2) ||
-        error instanceof SyntaxError ||
-        (status && !response?.ok && !retryable(status))
-      )
+        const rawText = await cancellable(attemptSignal, () => response.text()).catch((error) => {
+          if (attemptSignal.aborted) void response.body?.cancel().catch(() => {});
+          throw error;
+        });
+        return { status: response.status, data: JSON.parse(rawText) as unknown, rawText };
+      } catch (error) {
+        if (outerSignal.aborted) throw outerSignal.reason;
+        if (error instanceof AdapterError) throw error;
+        if (timeoutSignal.aborted) throw timeoutSignal.reason;
         throw error;
-      const wait = delay(response?.headers, i, options);
-      await sleep(signal, wait);
-    }
-  }
+      }
+    },
+    options,
+    signal,
+    classifyTransportError,
+  );
 }

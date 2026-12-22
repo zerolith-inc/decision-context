@@ -1,70 +1,69 @@
-import {
-  ValidationError,
-  type Thresholds,
-  type RawAnswer,
-  type RoutedAnswer,
-  type Questions,
-} from "./types.js";
-import { record } from "./util.js";
-export function validateThresholds(t: Thresholds) {
-  if (
-    !Number.isFinite(t.accept) ||
-    !Number.isFinite(t.reject) ||
-    t.reject < 0 ||
-    t.accept > 1 ||
-    t.reject > t.accept
-  )
+import { ValidationError } from "./errors.js";
+import { QuestionsSchema, ThresholdsOverrideSchema, ThresholdsSchema } from "./schemas.js";
+import type { Question, Questions, RawAnswer, RoutedAnswer, Thresholds } from "./types.js";
+
+const DEFAULT_THRESHOLDS: Thresholds = { accept: 0.8, reject: 0.2 };
+
+export function validateThresholds(thresholds: Thresholds): Thresholds {
+  const parsed = ThresholdsSchema.safeParse(thresholds);
+  if (!parsed.success) {
     throw new ValidationError("invalid_thresholds");
-  return t;
+  }
+  return parsed.data;
 }
-const text = (v: unknown) => typeof v === "string" && !!v.trim();
+
+export function resolveThresholds(
+  question: Question,
+  request?: Partial<Thresholds> | null,
+  defaults?: Partial<Thresholds> | null,
+): Thresholds {
+  for (const candidate of [question.thresholds, request, defaults]) {
+    if (candidate != null && !ThresholdsOverrideSchema.safeParse(candidate).success) {
+      throw new ValidationError("invalid_thresholds");
+    }
+  }
+  return validateThresholds({
+    accept:
+      question.thresholds?.accept ??
+      request?.accept ??
+      defaults?.accept ??
+      DEFAULT_THRESHOLDS.accept,
+    reject:
+      question.thresholds?.reject ??
+      request?.reject ??
+      defaults?.reject ??
+      DEFAULT_THRESHOLDS.reject,
+  });
+}
+
 export function validateQuestions(
   questions: Questions,
-  request?: Partial<Thresholds>,
-  defaults?: Partial<Thresholds>,
-) {
-  if (!record(questions) || !Object.keys(questions).length || Object.keys(questions).length > 100)
-    throw new ValidationError("invalid_questions");
+  request?: Partial<Thresholds> | null,
+  defaults?: Partial<Thresholds> | null,
+): Record<string, Thresholds> {
+  const parsed = QuestionsSchema.safeParse(questions);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    if (issue?.path.includes("thresholds")) {
+      throw new ValidationError("invalid_thresholds");
+    }
+    throw new ValidationError("invalid_question");
+  }
   return Object.fromEntries(
-    Object.entries(questions).map(([name, q]) => {
-      if (!name || !q || (q.instructions != null && typeof q.instructions !== "string"))
-        throw new ValidationError("invalid_question");
-      const c = q.criteria;
-      const pairs = c != null && record(c) ? Object.entries(c) : [];
-      const validValues = pairs.every(([, v]) => v === null || typeof v === "string");
-      const valid =
-        q.type === "noul"
-          ? (c == null || record(c)) &&
-            validValues &&
-            pairs.every(([k]) => k === "true" || k === "false") &&
-            (text(q.instructions) || pairs.some(([, v]) => text(v)))
-          : q.type === "choice"
-            ? validValues && pairs.length >= 2 && pairs.length <= 255 && pairs.every(([k]) => k)
-            : q.type === "score" &&
-              Array.isArray(c) &&
-              c.length >= 2 &&
-              c.length <= 10 &&
-              c.every(text);
-      if (!valid) throw new ValidationError("invalid_question");
-      if ([q.thresholds, request, defaults].some((t) => t != null && !record(t)))
-        throw new ValidationError("invalid_thresholds");
-      return [
-        name,
-        validateThresholds({
-          accept: q.thresholds?.accept ?? request?.accept ?? defaults?.accept ?? 0.8,
-          reject: q.thresholds?.reject ?? request?.reject ?? defaults?.reject ?? 0.2,
-        }),
-      ];
-    }),
+    Object.entries(questions).map(([name, question]) => [
+      name,
+      resolveThresholds(question, request, defaults),
+    ]),
   );
 }
+
 export function route(answer: RawAnswer, thresholds: Thresholds): RoutedAnswer {
   validateThresholds(thresholds);
-  if (answer.type === "refusal") return { answer, status: "refusal", thresholds };
-  const v = answer.type === "noul" ? answer.noul : answer.confidence;
-  return {
-    answer,
-    thresholds,
-    status: v >= thresholds.accept ? "accepted" : v <= thresholds.reject ? "rejected" : "uncertain",
-  };
+  if (answer.type === "refusal") {
+    return { answer, status: "refusal", thresholds };
+  }
+  const value = answer.type === "noul" ? answer.noul : answer.confidence;
+  const status =
+    value >= thresholds.accept ? "accepted" : value <= thresholds.reject ? "rejected" : "uncertain";
+  return { answer, thresholds, status };
 }

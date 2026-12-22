@@ -1,12 +1,16 @@
-# `decision-context` v0.1 Canonical Specification
+# `decision-context` Canonical Specification
 
 This document defines the canonical cross-language behavior for `decision-context` across Go (`go/`), TypeScript (`ts/`), Python (`py/`), and Rust (`rust/`). Every language implementation MUST pass 100% of `spec/conformance/*.json`.
 
 ## Scope & Principles
-- Neutral, standalone, lightweight OSS library for feeding structured context into System One decision models and routing on probabilities.
-- Built-in providers: `inline`, `http`, `github`, `files` (+ 1-function custom provider API).
-- Built-in model adapters: `typesafe`, `cloudflare`, `vercel`, `openrouter`, `orcarouter`, `openai-compat` (`calibrated: false` enforced) (+ `defineAdapter`).
-- Minimal runtime dependencies: Go stdlib-only, TypeScript zero runtime dependencies (Web Standard `fetch` & `crypto.subtle`), Python `httpx` only, Rust `reqwest` + `serde` + `tokio` + `sha2` + `glob` + `thiserror` (+ optional `axum` feature).
+- Focused, standalone OSS library for feeding structured context into System One decision models and routing on calibrated probabilities.
+- Built-in providers: `inline` only, plus 1-function custom provider APIs (`defineProvider` / `NewProvider` / `@provider` / `fn_provider`). External I/O (HTTP/HTML, GitHub, databases, files, search) belongs in userland providers backed by idiomatic SDKs, not hand-rolled in core.
+- Built-in model adapters: `system-one` (generic `POST {base}/v1/systemone`) + thin gateway presets (`typesafe`, `vercel`, `openrouter`, `orcarouter`) + `cloudflare` (Workers AI), plus `defineAdapter` for custom models or uncalibrated fallbacks (`calibrated: false`).
+- Idiomatic runtime libraries per language rather than artificial zero-dependency plumbing:
+  - Go: `github.com/cenkalti/backoff/v5`, `golang.org/x/sync` (`errgroup`)
+  - TypeScript: `ky`, `zod` (pure Web Standard / ESM, no `node:*` imports)
+  - Python: `httpx`, `pydantic`, `tenacity`
+  - Rust: `reqwest`, `serde`, `tokio`, `sha2`, `thiserror`, `time`, `httpdate`, `backon` (+ optional `axum` feature)
 
 ---
 
@@ -139,6 +143,7 @@ Execution:
    - Concatenate Stage 1 provider outputs (`0..N1-1`) + Stage 2 provider outputs (`N1..N1+N2-1`), re-pack with the same `maxChars` to obtain `stage2State` and final `stateStats`.
    - Select `stage2Questions`: `unresolvedNames` if `reEvaluate == "unresolved"`, or all questions if `reEvaluate == "all"`.
    - Call `adapter.decide` with `stage2State` and `stage2Questions`, route returned answers, and overwrite those keys in a copy of `stage1Answers`.
+   - Aggregate `calibrated`: if all final answers come from Stage 2 (`reEvaluate == "all"` or `len(unresolvedNames) == len(questions)`), `calibrated = stage2.calibrated`; otherwise `calibrated = stage1.calibrated && stage2.calibrated`.
    - Record `escalated = true` and `stage2LatencyMs` (`>= 0`).
 
 ---
@@ -185,32 +190,35 @@ Output `ReplayReport`:
 
 ## 5. Model Adapters & Wire Protocols
 
-### 5.1 Sanitization & Adapter Contract
+### 5.1 Sanitization, Usage & Adapter Contract
 Before sending text to a model, normalize invalid UTF-8 and replace control chars (`U+0000..U+001F` except `\n`, `\t`, `\r`, plus `U+007F..U+009F`, `U+FDD0..U+FDEF`, `U+FFFE`, `U+FFFF`) with `' '`.
 Adapter contract (`defineAdapter`):
 - Input: `{ state, questions (wire questions without local thresholds), model? }`
 - Output: `{ model, calibrated, answers, usage?: { inputTokens?, outputTokens? } }`
+- Usage normalization: normalize upstream `inputTokens ?? input_tokens ?? prompt_tokens` and `outputTokens ?? output_tokens ?? completion_tokens`.
 - Missing any requested question key in response `answers` MUST fail with an adapter protocol error.
+- Adapters MUST propagate upstream error details cleanly: on non-2xx HTTP responses, read up to `4 KiB` (UTF-8 boundary safe), extract JSON `error.message` / `errors[0].message` / `message` / `detail` (or trimmed plain text), and surface `AdapterError` formatted as `"HTTP {status}: {detail}"` (or `"HTTP {status}"` if empty).
 
 ### 5.2 Retry, Backoff + Jitter, `Retry-After`, Timeout & Cancellation
 - Retryable: HTTP `408`, `429`, `500..599`, and transient transport/timeout errors (never retry caller cancellation or HTTP `400`, `401`, `403`, `404`, `422`).
-- Defaults: `maxRetries = 2` (up to 3 total attempts), `backoffInitialMs = 500`, `backoffMaxMs = 5000`, `backoffJitter = 0.25`, `maxRetryAfterMs = 60000`.
+- Defaults: `maxRetries = 2` (up to 3 total attempts), `backoffInitialMs = 500`, `backoffMaxMs = 5000`, `backoffJitter = 0.25`, `maxRetryAfterMs = 60000`, per-attempt timeout `10000` ms. All retry/backoff knobs are configurable in all four languages.
 - `Retry-After` precedence:
-  1. `retry-after-ms` header if finite `0 <= ms <= 60000`
-  2. `Retry-After` header if non-negative seconds (`s * 1000 <= 60000`) or HTTP-date (`0 <= delta <= 60000`)
-  3. Exponential backoff with jitter: `exp = min(backoffInitialMs * 2^attempt, backoffMaxMs)`, wait `round(exp * (1 - rand() * backoffJitter))` ms.
-- Per-attempt timeout defaults: `10000` ms for System One adapters, `30000` ms for `openai-compat`.
+  1. `retry-after-ms` header if finite `0 <= ms <= maxRetryAfterMs`
+  2. `Retry-After` header if non-negative seconds (`s * 1000 <= maxRetryAfterMs`) or HTTP-date (`0 <= delta <= maxRetryAfterMs`)
+  3. Bounded exponential backoff with jitter.
 - Caller cancellation immediately aborts in-flight HTTP calls and backoff sleeps.
 
-### 5.3 Built-in Adapters
-- `typesafe` (`calibrated: true`): default base `https://api.typesafe.ai` -> `POST {base}/v1/systemone`, env `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`, `TYPESAFE_DEFAULT_MODEL`, default model `jev-latest`.
-- `cloudflare` (`calibrated: true`): default base `https://api.cloudflare.com/client/v4` -> `POST {base}/accounts/{accountId}/ai/run/{model}` (preserve `/` in `{model}`), env `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, default model `@cf/typesafe/jev`. Unwraps `{ success, errors, result }` envelope when present (`success == false` is error).
-- `vercel` (`calibrated: true`): default base `https://ai-gateway.vercel.sh/typesafe` -> `POST {base}/v1/systemone`, env `AI_GATEWAY_API_KEY` / `VERCEL_AI_GATEWAY_API_KEY`, default model `jev-latest`.
-- `openrouter` (`calibrated: true`): default base `https://openrouter.ai/api` -> `POST {base}/v1/systemone`, env `OPENROUTER_API_KEY`, default model `typesafe/jev-latest`.
-- `orcarouter` (`calibrated: true`): default base `https://api.orcarouter.ai` -> `POST {base}/v1/systemone`, env `ORCAROUTER_API_KEY`, default model `typesafe/jev-latest`.
-- `openai-compat` (**`calibrated: false` enforced unconditionally**): default base `https://api.openai.com/v1` -> `POST {base}/chat/completions`, env `OPENAI_API_KEY`, `OPENAI_BASE_URL`, default model `gpt-4o-mini`. Allows empty `apiKey` when custom `baseUrl` is configured (local Ollama/vLLM). Uses `temperature: 0` + `response_format` (`json_schema` strict by default, optional `json_object`). Handles `choices[0].message.refusal` and `finish_reason == "content_filter"` as refusal for all questions. Strips markdown code fences if present.
+### 5.3 Built-in System One Adapters
+- **`system-one`** (`calibrated: true`): generic System One adapter posting `{ model, state, questions }` to `POST {base}/v1/systemone`. Requires `apiKey` (`missing_api_key`) for default public endpoints; allows empty `apiKey` (omits `Authorization` header) when an explicit custom `baseUrl` is configured.
+- Thin presets over `system-one`:
+  - `typesafe`: default base `https://api.typesafe.ai` (env `TYPESAFE_BASE_URL`), env `TYPESAFE_API_KEY`, default model `jev-latest` (env `TYPESAFE_DEFAULT_MODEL`).
+  - `vercel`: default base `https://ai-gateway.vercel.sh/typesafe`, env `AI_GATEWAY_API_KEY` / `VERCEL_AI_GATEWAY_API_KEY`, default model `jev-latest`.
+  - `openrouter`: default base `https://openrouter.ai/api`, env `OPENROUTER_API_KEY`, default model `typesafe/jev-latest`.
+  - `orcarouter`: default base `https://api.orcarouter.ai`, env `ORCAROUTER_API_KEY`, default model `typesafe/jev-latest`.
+- **`cloudflare`** (`calibrated: true`): dedicated Cloudflare config holding `accountId` (required: `missing_account_id`, URL-escaped as a single path segment), default base `https://api.cloudflare.com/client/v4`, env `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID`, default model `@cf/typesafe/jev`, posting `{ state, questions }` to `POST {base}/accounts/{escapedAccountId}/ai/run/{model}` (preserving `/` in `{model}`). Unwraps `{ success, errors, result }` envelope; when `success == false`, returns an upstream `AdapterError` joining `errors` messages (NOT a protocol error).
+- Custom / uncalibrated models: implement via `defineAdapter` (setting `calibrated: false` for uncalibrated LLMs) using the provider's official SDK.
 
-URL normalization: trim trailing `/`; do not duplicate `/v1/systemone` or `/chat/completions` if `baseUrl` already ends with it.
+URL normalization: trim trailing `/`; do not duplicate `/v1/systemone` if `baseUrl` already ends with it.
 System One response normalization:
 - `type == "refusal"` or `refusal == true` or non-empty string `refusal` -> `RefusalAnswer`.
 - `noul`: clamp finite float to `[0.0, 1.0]`.
@@ -219,23 +227,27 @@ System One response normalization:
 
 ---
 
-## 6. Built-in Providers (`inline`, `http`, `github`, `files`) & Custom Provider API
+## 6. Providers (`inline` + Custom Provider API)
 - Custom 1-function API:
   - TS: `defineProvider({ name, priority?, timeoutMs?, required?, fetch(input, { signal }) })`
   - Go: `NewProvider(ProviderConfig{Name, Priority, Timeout, Required}, ProviderFunc)`
   - Python: `@provider(name=..., priority=0, timeout_ms=5000, required=False)`
   - Rust: `Provider` trait + `fn_provider(ProviderConfig, closure)`
-- Built-in providers:
-  1. `inline`: accepts chunk array or key->value map (string values kept verbatim, structured values serialized as key-sorted formatted JSON). Default timeout `1000` ms.
-  2. `http`: fetches URL (`GET` default, custom `method`/`headers`/`body`/`id`/`extractText`/`maxBytes` default 2 MiB). Non-2xx returns error. When `Content-Type` is HTML/XHTML and `extractText` is true (default), strips `<script>`, `<style>`, `<noscript>`, comments, converts block tags to newlines, strips tags, decodes standard & numeric HTML entities, normalizes whitespace. Metadata: `{ url, status, content_type }`. Default timeout `5000` ms.
-  3. `github`: fetches GitHub REST API (`apiBaseUrl` default `https://api.github.com`, optional `token` falling back to `GITHUB_TOKEN`, headers `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: decision-context/0.1`). Supports structured target or GitHub URL (`issue`, `pull`, `repo`, `readme`), returning deterministic IDs `github:{owner}/{repo}#issue-{n}`, `#pr-{n}`, `#repo`, `#readme`. Default timeout `8000` ms.
-  4. `files`: reads explicit paths and glob patterns (`paths`, optional `baseDir` rejecting path traversal / symlinks escaping `baseDir`, `maxBytesPerFile` default 512 KiB). Skips binary files containing NUL (`\x00`), truncates at valid UTF-8 boundary, deduplicates and sorts normalized `/`-separated paths by UTF-8 byte ascending order, emitting `id: "file:{normalizedPath}"` and `metadata: { path: normalizedPath }`. Default timeout `5000` ms.
+- Built-in `inline` provider: accepts a chunk array or key->value map (string values kept verbatim, structured values serialized as key-sorted formatted JSON). Default timeout `1000` ms.
 
 ---
 
 ## 7. HTTP `/v1/decisions` Endpoint Contract
 - Helpers: TS `engine.toFetchHandler({ path? })`, Go `engine.Handler(opts...) http.Handler`, Python `engine.to_asgi(path="/v1/decisions")`, Rust `engine.router()` (`axum` feature).
-- Default path: `POST /v1/decisions`. Wrong path -> `404`, wrong method -> `405` (`Allow: POST`), body > 4 MiB -> `413`, invalid JSON -> `400`, validation error -> `422`, upstream/required-provider error -> `502`, timeout -> `504`.
+- Default path: `POST /v1/decisions`.
+- Unified error status & `error.code` contract (with non-empty descriptive `error.message`, never exposing secrets):
+  - `404` -> `not_found`
+  - `405` -> `method_not_allowed` (`Allow: POST` header required)
+  - `413` -> `body_too_large` (body > 4 MiB)
+  - `400` -> `invalid_json`
+  - `422` -> `validation_error`
+  - `504` -> `timeout`
+  - `502` -> `upstream_error`
 - Request JSON: `{ questions, chunks?, input?, model?, thresholds?, stateBudget? }`. Non-empty `chunks` are appended as Stage 1 provider `name: "request"`, `priority: 0`.
 - Success (`200`): `{ model, calibrated, answers, metadata: { inputHash, escalated, latencyMs, stage1LatencyMs, stage2LatencyMs, stateStats, providerStats, warnings } }`.
 - Error: `{ error: { code, message } }`.

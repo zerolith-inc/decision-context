@@ -1,4 +1,3 @@
-import asyncio
 import inspect
 import time
 from collections.abc import Callable, Sequence
@@ -8,11 +7,14 @@ from typing import Any
 import httpx
 
 from .adapters import Adapter
-from .asgi import App, handler
-from .packer import Output, budget, pack_state
+from .asgi import App, to_asgi
+from .errors import ValidationError
+from .hash import compute_input_hash
+from .packer import Output, pack_state
 from .providers import Provider, inline_provider
-from .replay import compute_input_hash
-from .router import resolve, route
+from .router import resolve_thresholds, route
+from .runner import elapsed_ms, run_stage
+from .schemas import validate_budget, validate_chunks, validate_questions
 from .types import (
     ContextChunk,
     DecisionTrace,
@@ -21,52 +23,9 @@ from .types import (
     ProviderWarning,
     Questions,
     RoutedAnswer,
+    StateStats,
     Thresholds,
-    validate,
-    validate_chunks,
 )
-
-
-def elapsed(start: float) -> int:
-    return int((time.monotonic() - start) * 1000)
-
-
-async def fetch(
-    p: Provider, data: Any, stage: int
-) -> tuple[Output, ProviderStat, ProviderWarning | None]:
-    start = time.monotonic()
-    config = p.config
-    stat: ProviderStat = {
-        "name": config.name,
-        "stage": stage,
-        "status": "ok",
-        "chunkCount": 0,
-        "latencyMs": 0,
-    }
-    warning: ProviderWarning | None = None
-    try:
-        chunks = await asyncio.wait_for(p.fetch(data), config.timeout_ms / 1000)
-        validate_chunks(chunks)
-    except Exception as exc:
-        timeout = isinstance(exc, (TimeoutError, httpx.TimeoutException))
-        if config.required:
-            if timeout:
-                raise TimeoutError("required_provider_timeout") from exc
-            raise RuntimeError("required_provider_failed") from exc
-        chunks = []
-        code = "timeout" if timeout else "error"
-        message = str(exc) or code
-        stat["status"] = code
-        stat["error"] = message
-        warning = {
-            "provider": config.name,
-            "stage": stage,
-            "code": code,
-            "message": message,
-        }
-    stat["chunkCount"] = len(chunks)
-    stat["latencyMs"] = elapsed(start)
-    return (config, chunks), stat, warning
 
 
 class DecisionEngine:
@@ -84,16 +43,16 @@ class DecisionEngine:
         include_raw_state_in_trace: bool = False,
     ) -> None:
         if re_evaluate not in ("unresolved", "all"):
-            raise ValueError("invalid_re_evaluate")
+            raise ValidationError("invalid_re_evaluate")
         self.adapter = adapter
         self.providers = tuple(providers)
-        self.extra = tuple(escalate_providers)
-        self.trigger = set(escalate_on)
+        self.escalate_providers = tuple(escalate_providers)
+        self.escalate_on = set(escalate_on)
         self.re_evaluate = re_evaluate
-        self.max_chars = budget(max_chars)
-        self.defaults = resolve(thresholds)
-        self.sink = trace_sink
-        self.include_state = include_raw_state_in_trace
+        self.max_chars = validate_budget(max_chars)
+        self.defaults = resolve_thresholds(thresholds)
+        self.trace_sink = trace_sink
+        self.include_raw_state_in_trace = include_raw_state_in_trace
 
     async def decide(
         self,
@@ -106,59 +65,72 @@ class DecisionEngine:
         state_budget: dict[str, int] | None = None,
     ) -> Obj:
         start = time.monotonic()
-        validate(questions)
-        for q in questions.values():
-            resolve(self.defaults, thresholds, q.get("thresholds"))
+        validate_questions(questions)
+        for question in questions.values():
+            resolve_thresholds(self.defaults, thresholds, question.get("thresholds"))
         if state_budget is not None and not isinstance(state_budget, dict):
-            raise ValueError("invalid_budget")
+            raise ValidationError("invalid_budget")
         if model is not None and not isinstance(model, str):
-            raise ValueError("invalid_model")
-        limit = budget((state_budget or {}).get("maxChars", self.max_chars))
-        initial = self.providers
+            raise ValidationError("invalid_model")
+        limit = validate_budget((state_budget or {}).get("maxChars", self.max_chars))
+
+        stage1_providers = self.providers
         if chunks is not None:
             validate_chunks(chunks)
             if chunks:
-                initial += (inline_provider(chunks, name="request"),)
+                stage1_providers += (inline_provider(chunks, name="request"),)
+
         outputs: list[Output] = []
         stats: list[ProviderStat] = []
         warnings: list[ProviderWarning] = []
         answers: dict[str, RoutedAnswer] = {}
         batch = questions
-        timings = []
+        timings: list[int] = []
         calibrated = True
-        for stage, providers in enumerate((initial, self.extra), 1):
+        state = ""
+        packed: StateStats = {
+            "charCount": 0,
+            "maxChars": limit,
+            "includedChunks": [],
+            "truncatedChunks": [],
+            "droppedChunks": [],
+        }
+        result: Obj = {}
+
+        for stage, providers in enumerate(
+            (stage1_providers, self.escalate_providers), 1
+        ):
             stage_start = time.monotonic()
-            tasks = [asyncio.create_task(fetch(p, input, stage)) for p in providers]
-            try:
-                results = await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-            for output, stat, warning in results:
-                outputs.append(output)
-                stats.append(stat)
-                if warning:
-                    warnings.append(warning)
+            stage_outputs, stage_stats, stage_warnings = await run_stage(
+                providers, input, stage
+            )
+            outputs.extend(stage_outputs)
+            stats.extend(stage_stats)
+            warnings.extend(stage_warnings)
+
             state, packed = pack_state(outputs, limit)
             try:
                 result = await self.adapter.decide(state, batch, model)
-            except (TimeoutError, httpx.TimeoutException) as exc:
-                raise TimeoutError("model_timeout") from exc
-            except Exception as exc:
-                raise RuntimeError("model_failed") from exc
-            calibrated = calibrated and result["calibrated"]
+            except httpx.TimeoutException as exc:
+                raise TimeoutError(str(exc) or "model_timeout") from exc
+
+            if stage == 1 or self.re_evaluate == "all" or len(batch) == len(questions):
+                calibrated = bool(result["calibrated"])
+            else:
+                calibrated = calibrated and bool(result["calibrated"])
+
             answers.update(route(batch, result["answers"], self.defaults, thresholds))
-            timings.append(elapsed(stage_start))
+            timings.append(elapsed_ms(stage_start))
+
             unresolved = {
-                k: q
-                for k, q in questions.items()
-                if answers[k]["status"] in self.trigger
+                key: question
+                for key, question in questions.items()
+                if answers[key]["status"] in self.escalate_on
             }
-            if not self.extra or not unresolved:
+            if not self.escalate_providers or not unresolved:
                 break
             batch = questions if self.re_evaluate == "all" else unresolved
+
         trace: DecisionTrace = {
             "traceVersion": "0.1",
             "timestamp": datetime.now(UTC).isoformat(),
@@ -168,21 +140,25 @@ class DecisionEngine:
             "escalated": len(timings) > 1,
             "stateStats": packed,
             "providerStats": stats,
-            "answers": {k: v["answer"] for k, v in answers.items()},
-            "latencyMs": elapsed(start),
+            "answers": {key: value["answer"] for key, value in answers.items()},
+            "latencyMs": elapsed_ms(start),
             "stage1LatencyMs": timings[0],
             "stage2LatencyMs": timings[1] if len(timings) > 1 else None,
         }
-        metadata = {
-            k: v
-            for k, v in trace.items()
-            if k not in {"traceVersion", "timestamp", "model", "calibrated", "answers"}
+        metadata: Obj = {
+            "inputHash": trace["inputHash"],
+            "escalated": trace["escalated"],
+            "latencyMs": trace["latencyMs"],
+            "stage1LatencyMs": trace["stage1LatencyMs"],
+            "stage2LatencyMs": trace["stage2LatencyMs"],
+            "stateStats": trace["stateStats"],
+            "providerStats": trace["providerStats"],
+            "warnings": warnings,
         }
-        metadata["warnings"] = warnings
-        if self.sink:
-            if self.include_state:
+        if self.trace_sink is not None:
+            if self.include_raw_state_in_trace:
                 trace["state"] = state
-            pending = self.sink(trace)
+            pending = self.trace_sink(trace)
             if inspect.isawaitable(pending):
                 await pending
         return {
@@ -193,7 +169,7 @@ class DecisionEngine:
         }
 
     def to_asgi(self, path: str = "/v1/decisions") -> App:
-        return handler(self, path)
+        return to_asgi(self, path)
 
 
 create_decisions = DecisionEngine

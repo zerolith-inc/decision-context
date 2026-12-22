@@ -2,15 +2,16 @@ package decisioncontext
 
 import (
 	"context"
-	"errors"
 	"slices"
-	"strings"
 	"time"
 )
 
+// StateBudget controls the maximum Unicode code points packed into state.
 type StateBudget struct {
 	MaxChars int `json:"maxChars"`
 }
+
+// Request specifies the questions and optional per-request context and overrides.
 type Request struct {
 	Questions   Questions           `json:"questions"`
 	Chunks      []ContextChunk      `json:"chunks,omitempty"`
@@ -19,18 +20,27 @@ type Request struct {
 	Thresholds  *ThresholdsOverride `json:"thresholds,omitempty"`
 	StateBudget *StateBudget        `json:"stateBudget,omitempty"`
 }
+
+// Response contains the routed answers and execution metadata from Decide.
 type Response struct {
 	Model      string                  `json:"model"`
 	Calibrated bool                    `json:"calibrated"`
 	Answers    map[string]RoutedAnswer `json:"answers"`
 	Metadata   Metadata                `json:"metadata"`
 }
+
+// EscalationConfig configures optional single-step Stage 2 evidence collection.
 type EscalationConfig struct {
 	EscalateProviders []Provider
 	EscalateOn        []string
 	ReEvaluate        string
 }
+
+// TraceSink receives a DecisionTrace after each successful Decide call.
 type TraceSink func(DecisionTrace)
+
+// Engine orchestrates providers, deterministic packing, model invocation,
+// routing, optional Stage 2 escalation, and trace emission.
 type Engine struct {
 	Adapter                Adapter
 	Providers              []Provider
@@ -41,122 +51,97 @@ type Engine struct {
 	IncludeRawStateInTrace bool
 }
 
+// Decide executes the decision pipeline for req and returns routed answers.
 func (e Engine) Decide(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	var r Response
-	if len(req.Questions) < 1 || len(req.Questions) > 100 {
-		return r, invalid("invalid_questions", "expected 1 to 100 questions")
+	budget, resolved, es, stage1Providers, adapter, err := e.prepare(req)
+	if err != nil {
+		return Response{}, err
 	}
-	budget := 24000
-	for _, b := range []*StateBudget{e.StateBudget, req.StateBudget} {
-		if b != nil {
-			budget = b.MaxChars
-		}
+
+	resp := Response{
+		Answers:  map[string]RoutedAnswer{},
+		Metadata: Metadata{Warnings: []ProviderWarning{}, RunStats: RunStats{ProviderStats: []ProviderStat{}}},
 	}
-	if budget < 1 {
-		return r, invalid("invalid_budget", "maxChars must be positive")
-	}
-	thresholds := Thresholds{.8, .2}
-	if e.Thresholds != nil {
-		thresholds = *e.Thresholds
-	}
-	thresholds = thresholds.override(req.Thresholds)
-	resolved := map[string]Thresholds{}
-	for name, q := range req.Questions {
-		if _, ok := q.criteria(); !ok || name == "" {
-			return r, invalid("invalid_questions", "invalid question "+name)
-		}
-		resolved[name] = thresholds.override(q.Thresholds)
-		if err := resolved[name].validate(); err != nil {
-			return r, err
-		}
-	}
-	if e.Adapter == nil {
-		return r, errors.New("missing adapter")
-	}
-	ps := slices.Clone(e.Providers)
-	if len(req.Chunks) > 0 {
-		for _, c := range req.Chunks {
-			if strings.TrimSpace(c.ID) == "" {
-				return r, invalid("invalid_chunk", "empty id")
-			}
-		}
-		ps = append(ps, NewProvider(ProviderConfig{Name: "request"}, func(context.Context, any) ([]ContextChunk, error) { return req.Chunks, nil }))
-	}
-	es := e.Escalation
-	if es.EscalateOn == nil {
-		es.EscalateOn = []string{"uncertain", "refusal"}
-	}
-	if es.ReEvaluate != "" && es.ReEvaluate != "unresolved" && es.ReEvaluate != "all" {
-		return r, invalid("invalid_escalation", "invalid reEvaluate")
-	}
-	r.Answers = map[string]RoutedAnswer{}
-	m := &r.Metadata
-	m.ProviderStats = []ProviderStat{}
-	m.Warnings = []ProviderWarning{}
+
 	var outputs []ProviderOutput
 	var state string
-	qs := req.Questions
+	currentProviders, currentQuestions := stage1Providers, req.Questions
+
 	for stage := 1; stage <= 2; stage++ {
-		at := time.Now()
-		batch, err := collect(ctx, ps, req.Input, stage, m)
+		stageStart := time.Now()
+		batch, err := collectProviders(ctx, currentProviders, req.Input, stage, &resp.Metadata)
 		if err != nil {
 			return Response{}, err
 		}
 		outputs = append(outputs, batch...)
-		state, m.StateStats, err = Pack(outputs, budget)
+		if state, resp.Metadata.StateStats, err = Pack(outputs, budget); err != nil {
+			return Response{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return Response{}, err
+		}
+
+		out, err := adapter.Decide(ctx, AdapterInput{State: state, Questions: currentQuestions, Model: req.Model})
 		if err != nil {
 			return Response{}, err
 		}
-		if err = ctx.Err(); err != nil {
-			return Response{}, err
+		resp.Model = out.Model
+		if stage == 1 || es.ReEvaluate == "all" || len(currentQuestions) == len(req.Questions) {
+			resp.Calibrated = out.Calibrated
+		} else {
+			resp.Calibrated = resp.Calibrated && out.Calibrated
 		}
-		adapter, ok := e.Adapter.(AdapterFunc)
-		if !ok {
-			adapter = e.Adapter.Decide
-		}
-		out, err := adapter.Decide(ctx, AdapterInput{state, qs, req.Model})
-		if err != nil {
-			return Response{}, err
-		}
-		r.Model = out.Model
-		r.Calibrated = out.Calibrated && (stage == 1 || r.Calibrated || len(qs) == len(req.Questions))
+
 		pending := Questions{}
-		for k, q := range qs {
-			a := out.Answers[k]
-			t := resolved[k]
-			status := t.route(a)
-			r.Answers[k] = RoutedAnswer{status, t, a}
+		for name, q := range currentQuestions {
+			answer, t := out.Answers[name], resolved[name]
+			status := Route(answer, t)
+			resp.Answers[name] = RoutedAnswer{Status: status, Thresholds: t, Answer: answer}
 			if slices.Contains(es.EscalateOn, status) {
-				pending[k] = q
+				pending[name] = q
 			}
 		}
-		elapsed := time.Since(at).Milliseconds()
+
+		elapsed := time.Since(stageStart).Milliseconds()
 		if stage == 2 {
-			m.Stage2LatencyMs = &elapsed
+			resp.Metadata.Stage2LatencyMs = &elapsed
 			break
 		}
-		m.Stage1LatencyMs = elapsed
+		resp.Metadata.Stage1LatencyMs = elapsed
 		if len(pending) == 0 || len(es.EscalateProviders) == 0 {
 			break
 		}
-		m.Escalated = true
-		ps = es.EscalateProviders
+		resp.Metadata.Escalated = true
+		currentProviders = es.EscalateProviders
 		if es.ReEvaluate != "all" {
-			qs = pending
+			currentQuestions = pending
 		}
 	}
-	m.InputHash = ComputeInputHash(state, req.Questions)
-	m.LatencyMs = time.Since(start).Milliseconds()
-	if e.TraceSink != nil {
-		trace := DecisionTrace{RunStats: m.RunStats, TraceVersion: "0.1", Timestamp: time.Now().UTC(), Model: r.Model, Calibrated: r.Calibrated, Answers: map[string]RawAnswer{}}
-		for k, a := range r.Answers {
-			trace.Answers[k] = a.Answer
-		}
-		if e.IncludeRawStateInTrace {
-			trace.State = &state
-		}
-		e.TraceSink(trace)
+
+	resp.Metadata.InputHash = ComputeInputHash(state, req.Questions)
+	resp.Metadata.LatencyMs = time.Since(start).Milliseconds()
+	e.emitTrace(resp, state)
+	return resp, nil
+}
+
+func (e Engine) emitTrace(resp Response, state string) {
+	if e.TraceSink == nil {
+		return
 	}
-	return r, nil
+	trace := DecisionTrace{
+		RunStats:     resp.Metadata.RunStats,
+		TraceVersion: "0.1",
+		Timestamp:    time.Now().UTC(),
+		Model:        resp.Model,
+		Calibrated:   resp.Calibrated,
+		Answers:      make(map[string]RawAnswer, len(resp.Answers)),
+	}
+	for name, routed := range resp.Answers {
+		trace.Answers[name] = routed.Answer
+	}
+	if e.IncludeRawStateInTrace {
+		trace.State = &state
+	}
+	e.TraceSink(trace)
 }
