@@ -65,7 +65,7 @@ Built-in adapters:
 - `dc.openrouter_adapter()`
 - `dc.orcarouter_adapter()`
 - `dc.cloudflare_adapter()` (requires `CLOUDFLARE_ACCOUNT_ID` / `account_id`)
-- `dc.system_one_adapter(...)` for any custom System One endpoint
+- `dc.system_one_adapter("https://example.com", model="my-model")` for any custom System One endpoint
 
 For any other model API, wrap an async function with `@dc.define_adapter` and
 return `{"model": ..., "calibrated": bool, "answers": ...}`.

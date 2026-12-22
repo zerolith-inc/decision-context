@@ -4,13 +4,13 @@ from urllib.parse import quote
 
 import httpx
 
-from ..errors import AdapterError, AdapterProtocolError, ValidationError
+from ..errors import AdapterError, AdapterProtocolError
 from ..types import Obj
 from .base import Adapter
 from .normalize import normalize_usage
 from .retry import retry_async, validate_retry_config
-from .system_one import resolve_endpoint
-from .transport import post_json, session
+from .system_one import DEFAULT_TIMEOUT_MS, resolve_endpoint
+from .transport import post_json, session, truncate_utf8_bytes
 
 
 def _extract_cloudflare_errors(data: Obj) -> str:
@@ -36,7 +36,7 @@ def cloudflare_adapter(
     model: str | None = None,
     client: httpx.AsyncClient | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
-    timeout_ms: int = 10000,
+    timeout_ms: int | None = None,
     max_retries: int = 2,
     backoff_initial_ms: int = 500,
     backoff_max_ms: int = 5000,
@@ -47,16 +47,18 @@ def cloudflare_adapter(
     resolved_account = (
         os.getenv("CLOUDFLARE_ACCOUNT_ID") if account_id is None else account_id
     )
-    if not resolved_account or not resolved_account.strip():
-        raise ValidationError("missing_account_id")
-    encoded_account = quote(resolved_account, safe="")
+    trimmed_account = resolved_account.strip() if resolved_account is not None else ""
+    if not trimmed_account:
+        raise ValueError("missing_account_id")
+    encoded_account = quote(trimmed_account, safe="")
     root, headers = resolve_endpoint(
         "https://api.cloudflare.com/client/v4",
         base_url,
         api_key,
         "CLOUDFLARE_API_TOKEN",
     )
-    timeout_seconds = timeout_ms / 1000.0
+    resolved_timeout_ms = DEFAULT_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    timeout_seconds = resolved_timeout_ms / 1000.0
     default_model = "@cf/typesafe/jev"
 
     async def decide(request: Obj) -> Obj:
@@ -87,7 +89,9 @@ def cloudflare_adapter(
                 raise AdapterError(
                     _extract_cloudflare_errors(data),
                     status_code=200,
-                    body=json.dumps(data),
+                    body=truncate_utf8_bytes(
+                        json.dumps(data, ensure_ascii=False).encode("utf-8")
+                    ),
                 )
             unwrapped = data.get("result")
             if not isinstance(unwrapped, dict):

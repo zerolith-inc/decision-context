@@ -158,7 +158,10 @@ def validate_thresholds(layer: Any) -> Thresholds:
         if value is not None:
             if type(value) not in (int, float):
                 raise ValidationError("invalid_thresholds")
-            filtered[key] = float(value)
+            try:
+                filtered[key] = float(value)
+            except OverflowError as exc:
+                raise ValidationError("invalid_thresholds") from exc
     try:
         parsed = _thresholds_adapter.validate_python(filtered)
     except PydanticValidationError as exc:

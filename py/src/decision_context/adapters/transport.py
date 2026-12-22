@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -48,8 +49,14 @@ def _extract_json_message(data: object) -> str:
     return ""
 
 
+def truncate_utf8_bytes(raw: bytes, max_bytes: int = MAX_ERROR_BYTES) -> str:
+    truncated = len(raw) > max_bytes
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    return decoder.decode(raw[:max_bytes], final=not truncated)
+
+
 def extract_error_detail(raw: bytes) -> tuple[str, str]:
-    body = raw[:MAX_ERROR_BYTES].decode("utf-8", errors="replace")
+    body = truncate_utf8_bytes(raw)
     trimmed = body.strip()
     if not trimmed:
         return body, ""
@@ -62,9 +69,10 @@ def extract_error_detail(raw: bytes) -> tuple[str, str]:
 
 
 async def _read_error_bytes(response: httpx.Response) -> bytes:
+    limit = MAX_ERROR_BYTES + 1
     buf = bytearray()
     async for chunk in response.aiter_bytes():
-        remaining = MAX_ERROR_BYTES - len(buf)
+        remaining = limit - len(buf)
         if remaining <= 0:
             break
         buf.extend(chunk[:remaining])

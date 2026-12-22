@@ -2,6 +2,7 @@ import json
 from collections.abc import Awaitable, Callable, MutableMapping
 from typing import TYPE_CHECKING, Any
 
+from .errors import AdapterError, ValidationError
 from .types import Obj
 
 if TYPE_CHECKING:
@@ -85,7 +86,7 @@ def to_asgi(engine: "DecisionEngine", path: str = "/v1/decisions") -> App:
                 model=payload.get("model"),
                 state_budget=payload.get("stateBudget"),
             )
-        except ValueError as exc:
+        except ValidationError as exc:
             return await respond(
                 422,
                 _error_body("validation_error", str(exc) or "Invalid request payload"),
@@ -95,10 +96,18 @@ def to_asgi(engine: "DecisionEngine", path: str = "/v1/decisions") -> App:
                 504,
                 _error_body("timeout", str(exc) or "Upstream request timed out"),
             )
-        except Exception as exc:
+        except AdapterError as exc:
             return await respond(
                 502,
-                _error_body("upstream_error", str(exc) or "Upstream request failed"),
+                _error_body(
+                    "upstream_error",
+                    f"Upstream model request failed (HTTP {exc.status_code})",
+                ),
+            )
+        except Exception:
+            return await respond(
+                502,
+                _error_body("upstream_error", "Upstream model request failed"),
             )
         await respond(200, result)
 

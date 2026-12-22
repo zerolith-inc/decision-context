@@ -30,11 +30,17 @@ def sanitize_request(state: str, questions: Questions) -> tuple[str, Questions]:
 
 
 def normalize_probability(value: Any, *, clamp: bool = False) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float):
         raise ValueError("invalid_probability")
-    if not clamp and not 0.0 <= value <= 1.0:
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError("invalid_probability") from exc
+    if not math.isfinite(numeric):
         raise ValueError("invalid_probability")
-    return max(0.0, min(1.0, float(value)))
+    if not clamp and not 0.0 <= numeric <= 1.0:
+        raise ValueError("invalid_probability")
+    return max(0.0, min(1.0, numeric))
 
 
 def normalize_answer(answer: Obj, question: Obj, *, system_one: bool) -> RawAnswer:
@@ -97,10 +103,10 @@ def normalize_answer(answer: Obj, question: Obj, *, system_one: bool) -> RawAnsw
     }
 
 
-def _first_present(mapping: Obj, keys: tuple[str, ...]) -> Any:
+def _first_int(mapping: Obj, keys: tuple[str, ...]) -> int | None:
     for key in keys:
         value = mapping.get(key)
-        if value is not None:
+        if type(value) is int:
             return value
     return None
 
@@ -110,12 +116,12 @@ def normalize_usage(data: Obj) -> dict[str, int] | None:
     if not isinstance(raw, dict):
         return None
     usage: dict[str, int] = {}
-    input_tokens = _first_present(raw, ("inputTokens", "input_tokens", "prompt_tokens"))
+    input_tokens = _first_int(raw, ("inputTokens", "input_tokens", "prompt_tokens"))
     if input_tokens is not None:
         usage["inputTokens"] = input_tokens
-    output_tokens = _first_present(
+    output_tokens = _first_int(
         raw, ("outputTokens", "output_tokens", "completion_tokens")
     )
     if output_tokens is not None:
         usage["outputTokens"] = output_tokens
-    return usage
+    return usage or None

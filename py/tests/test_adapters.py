@@ -125,17 +125,37 @@ async def test_upstream_error_body_truncated_utf8_safe() -> None:
     with pytest.raises(dc.AdapterError) as exc_info:
         await adapter.decide("ctx", {"q": questions["q"]})
     assert exc_info.value.status_code == 500
-    assert len(exc_info.value.body) == 4096
-    assert exc_info.value.body.startswith("a" * 4095)
-    assert exc_info.value.body.endswith("\ufffd")
+    assert exc_info.value.body == "a" * 4095
+    assert "\ufffd" not in exc_info.value.body
+    assert len(exc_info.value.body.encode("utf-8")) <= 4096
+
+
+async def test_cloudflare_error_body_truncated_utf8_safe() -> None:
+    prefix = "あ" * 1500  # 4500 UTF-8 bytes
+
+    def reply(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"success": False, "errors": [{"message": prefix}]}
+        )
+
+    adapter = dc.cloudflare_adapter(
+        api_key="k",
+        account_id="  acc-1  ",
+        transport=httpx.MockTransport(reply),
+        max_retries=0,
+    )
+    with pytest.raises(dc.AdapterError) as exc_info:
+        await adapter.decide("ctx", {"q": questions["q"]})
+    body = exc_info.value.body
+    assert len(body.encode("utf-8")) <= 4096
+    assert "\ufffd" not in body
 
 
 async def test_cloudflare_success_false_and_account_escaping() -> None:
-    seen_path = ""
+    seen_paths: list[str] = []
 
     def reply(r: httpx.Request) -> httpx.Response:
-        nonlocal seen_path
-        seen_path = r.url.raw_path.decode("ascii")
+        seen_paths.append(r.url.raw_path.decode("ascii"))
         return httpx.Response(
             200,
             json={
@@ -155,7 +175,17 @@ async def test_cloudflare_success_false_and_account_escaping() -> None:
     assert not isinstance(exc_info.value, dc.AdapterProtocolError)
     assert str(exc_info.value) == "bad token; rate limited"
     assert exc_info.value.status_code == 200
-    assert "/accounts/acct%2Fwith%20spaces%3F/ai/run/@cf/typesafe/jev" in seen_path
+    assert "/accounts/acct%2Fwith%20spaces%3F/ai/run/@cf/typesafe/jev" in seen_paths[0]
+
+    trimmed = dc.cloudflare_adapter(
+        api_key="k",
+        account_id="  acc-1  ",
+        transport=httpx.MockTransport(reply),
+        max_retries=0,
+    )
+    with pytest.raises(dc.AdapterError):
+        await trimmed.decide("ctx", {"q": questions["q"]})
+    assert "/accounts/acc-1/ai/run/@cf/typesafe/jev" in seen_paths[1]
 
 
 def test_api_key_and_account_id_requirements(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -171,14 +201,32 @@ def test_api_key_and_account_id_requirements(monkeypatch: pytest.MonkeyPatch) ->
     ):
         monkeypatch.delenv(var, raising=False)
 
-    with pytest.raises(dc.ValidationError, match="missing_api_key"):
+    for bad_url in (
+        None,
+        "https://api.typesafe.ai",
+        "https://api.typesafe.ai/",
+        "https://api.typesafe.ai/v1/systemone",
+        "https://api.typesafe.ai/v1/systemone/",
+    ):
+        with pytest.raises(ValueError, match="missing_api_key") as exc_info:
+            dc.typesafe_adapter(base_url=bad_url, api_key="")
+        assert not isinstance(exc_info.value, dc.ValidationError)
+
+    with pytest.raises(ValueError, match="missing_api_key") as exc_info:
         dc.typesafe_adapter()
-    with pytest.raises(dc.ValidationError, match="missing_account_id"):
+    assert not isinstance(exc_info.value, dc.ValidationError)
+
+    with pytest.raises(ValueError, match="missing_account_id") as exc_info:
         dc.cloudflare_adapter(api_key="k")
-    with pytest.raises(dc.ValidationError, match="missing_account_id"):
+    assert not isinstance(exc_info.value, dc.ValidationError)
+
+    with pytest.raises(ValueError, match="missing_account_id") as exc_info:
         dc.cloudflare_adapter(api_key="k", account_id="   ")
-    with pytest.raises(dc.ValidationError, match="missing_api_key"):
+    assert not isinstance(exc_info.value, dc.ValidationError)
+
+    with pytest.raises(ValueError, match="missing_api_key") as exc_info:
         dc.cloudflare_adapter(account_id="acct")
+    assert not isinstance(exc_info.value, dc.ValidationError)
 
     # Custom base_url allows omitted/empty api_key without Authorization header.
     adapter = dc.typesafe_adapter(base_url="http://localhost:8080")
@@ -187,6 +235,88 @@ def test_api_key_and_account_id_requirements(monkeypatch: pytest.MonkeyPatch) ->
         account_id="acct", base_url="http://localhost:8080"
     )
     assert cf_custom is not None
+
+    # Explicit base_url=None still honors TYPESAFE_BASE_URL.
+    monkeypatch.setenv("TYPESAFE_BASE_URL", "http://localhost:9090")
+    env_adapter = dc.typesafe_adapter(base_url=None)
+    assert env_adapter is not None
+
+
+async def test_typesafe_base_url_env_when_none_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    monkeypatch.setenv("TYPESAFE_BASE_URL", "http://localhost:9090")
+    seen_url = ""
+
+    def reply(r: httpx.Request) -> httpx.Response:
+        nonlocal seen_url
+        seen_url = str(r.url)
+        return httpx.Response(200, json={"answers": {"q": {"noul": 0.9}}})
+
+    adapter = dc.typesafe_adapter(base_url=None, transport=httpx.MockTransport(reply))
+    await adapter.decide("ctx", {"q": questions["q"]})
+    assert seen_url == "http://localhost:9090/v1/systemone"
+
+
+async def test_public_system_one_adapter_and_timeout_none() -> None:
+    import inspect
+
+    sig = inspect.signature(dc.system_one_adapter)
+    assert "base_url" in sig.parameters
+    assert "model" in sig.parameters
+    assert "default_base_url" not in sig.parameters
+    assert "env_api_key" not in sig.parameters
+    assert "default_model" not in sig.parameters
+
+    seen: list[tuple[str, dict[str, str], str, float | None]] = []
+
+    def reply(r: httpx.Request) -> httpx.Response:
+        body = json.loads(r.content)
+        timeout = r.extensions.get("timeout") or {}
+        seen.append(
+            (str(r.url), dict(r.headers), body.get("model", ""), timeout.get("read"))
+        )
+        return httpx.Response(200, json={"answers": {"q": {"noul": 0.9}}})
+
+    transport = httpx.MockTransport(reply)
+    adapter = dc.system_one_adapter(
+        "http://localhost:8080/", model="my-model", timeout_ms=None, transport=transport
+    )
+    out = await adapter.decide("ctx", {"q": questions["q"]})
+    assert out["model"] == "my-model"
+    assert seen[0][0] == "http://localhost:8080/v1/systemone"
+    assert "authorization" not in {k.lower() for k in seen[0][1]}
+    assert seen[0][2] == "my-model"
+    assert seen[0][3] == 10.0
+
+    for preset in (
+        dc.typesafe_adapter,
+        dc.vercel_adapter,
+        dc.openrouter_adapter,
+        dc.orcarouter_adapter,
+    ):
+        a = preset(api_key="k", timeout_ms=None, transport=transport)
+        await a.decide("ctx", {"q": questions["q"]})
+        assert seen[-1][3] == 10.0
+
+    cf_timeouts: list[float | None] = []
+
+    def cf_reply(r: httpx.Request) -> httpx.Response:
+        timeout = r.extensions.get("timeout") or {}
+        cf_timeouts.append(timeout.get("read"))
+        return httpx.Response(
+            200, json={"success": True, "result": {"answers": {"q": {"noul": 0.9}}}}
+        )
+
+    cf = dc.cloudflare_adapter(
+        api_key="k",
+        account_id="acc",
+        timeout_ms=None,
+        transport=httpx.MockTransport(cf_reply),
+    )
+    await cf.decide("ctx", {"q": questions["q"]})
+    assert cf_timeouts == [10.0]
 
 
 async def test_custom_base_url_omits_auth_header() -> None:
@@ -312,10 +442,22 @@ async def test_stage2_calibrated_aggregation(
             {"prompt_tokens": 12, "completion_tokens": 3},
             {"inputTokens": 12, "outputTokens": 3},
         ),
+        (
+            {},
+            None,
+        ),
+        (
+            {"input_tokens": True, "output_tokens": False},
+            None,
+        ),
+        (
+            {"inputTokens": True, "input_tokens": 5},
+            {"inputTokens": 5},
+        ),
     ],
 )
 async def test_usage_normalization(
-    raw_usage: dict[str, int], expected: dict[str, int]
+    raw_usage: dict[str, Any], expected: dict[str, int] | None
 ) -> None:
     def reply(_: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -324,7 +466,10 @@ async def test_usage_normalization(
 
     adapter = dc.typesafe_adapter(api_key="k", transport=httpx.MockTransport(reply))
     out = await adapter.decide("ctx", {"q": questions["q"]})
-    assert out["usage"] == expected
+    if expected is None:
+        assert "usage" not in out
+    else:
+        assert out["usage"] == expected
 
 
 async def test_timeout_cancel() -> None:
@@ -522,6 +667,7 @@ async def test_custom_retry_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     "key,answer",
     [
         ("q", {"noul": -0.1}),
+        ("q", {"noul": 10**309}),
         ("q", {"noul": float("nan")}),
         ("c", {"choice": "a", "probabilities": {"a": 1.1, "b": 0}}),
         ("c", {"choice": "a", "probabilities": {"a": 1, "b": 0}, "confidence": -0.1}),

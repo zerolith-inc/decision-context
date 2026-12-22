@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import httpx
@@ -74,9 +75,11 @@ async def test_asgi_error_contract() -> None:
         assert r200.status_code == 200
 
 
-async def test_asgi_adapter_error_surfaces_detail_without_secret() -> None:
+async def test_asgi_adapter_error_does_not_leak_upstream_body() -> None:
     def reply(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(401, json={"error": {"message": "invalid credentials"}})
+        return httpx.Response(
+            401, json={"error": {"message": "leaked super-secret-token"}}
+        )
 
     adapter = dc.typesafe_adapter(
         api_key="super-secret-token",
@@ -93,8 +96,53 @@ async def test_asgi_adapter_error_surfaces_detail_without_secret() -> None:
     assert r.status_code == 502
     payload = r.json()["error"]
     assert payload["code"] == "upstream_error"
-    assert "HTTP 401: invalid credentials" in payload["message"]
+    assert payload["message"] == "Upstream model request failed (HTTP 401)"
     assert "super-secret-token" not in payload["message"]
+    assert "leaked" not in payload["message"]
+
+
+async def test_asgi_custom_adapter_value_error_returns_502() -> None:
+    @dc.define_adapter
+    async def broken(_: dict[str, Any]) -> dict[str, Any]:
+        json.loads("not json")
+        return {"model": "m", "calibrated": True, "answers": {}}
+
+    app = dc.create_decisions(broken).to_asgi()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r = await client.post(
+            "/v1/decisions", json={"questions": {"q": dc.noul("ok?")}}
+        )
+    assert r.status_code == 502
+    payload = r.json()["error"]
+    assert payload["code"] == "upstream_error"
+    assert payload["message"] == "Upstream model request failed"
+
+
+async def test_huge_int_threshold_returns_422_and_validation_error() -> None:
+    @dc.define_adapter
+    async def model(_: dict[str, Any]) -> dict[str, Any]:
+        pytest.fail("model invoked")
+
+    engine = dc.create_decisions(model)
+    with pytest.raises(dc.ValidationError, match="invalid_thresholds"):
+        await engine.decide(
+            {"q": dc.noul("ok?")},
+            thresholds={"accept": 10**309},
+        )
+
+    app = engine.to_asgi()
+    raw = (
+        '{"questions":{"q":{"type":"noul","instructions":"ok?"}},'
+        f'"thresholds":{{"accept":{10**309}}}}}'
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        r = await client.post("/v1/decisions", content=raw)
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "validation_error"
 
 
 def test_validation() -> None:
