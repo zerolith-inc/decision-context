@@ -1,0 +1,378 @@
+{
+  "version": "0.1",
+  "cases": [
+    {
+      "name": "no_escalation_when_all_resolved",
+      "maxChars": 24000,
+      "defaultThresholds": {
+        "accept": 0.8,
+        "reject": 0.2
+      },
+      "escalateOn": [
+        "uncertain",
+        "refusal"
+      ],
+      "reEvaluate": "unresolved",
+      "questions": {
+        "urgent": {
+          "type": "noul",
+          "instructions": "Is it urgent?"
+        }
+      },
+      "stage1Providers": [
+        {
+          "name": "inline",
+          "priority": 10,
+          "required": false,
+          "behavior": "ok",
+          "chunks": [
+            {
+              "id": "c1",
+              "content": "Site down"
+            }
+          ]
+        }
+      ],
+      "escalateProviders": [
+        {
+          "name": "deep",
+          "priority": 20,
+          "required": false,
+          "behavior": "ok",
+          "chunks": [
+            {
+              "id": "c2",
+              "content": "Extra logs"
+            }
+          ]
+        }
+      ],
+      "stage1ModelAnswers": {
+        "urgent": {
+          "type": "noul",
+          "noul": 0.95
+        }
+      },
+      "stage2ModelAnswers": {},
+      "expected": {
+        "escalated": false,
+        "stage1State": "### [inline] c1\nSite down",
+        "stage2State": null,
+        "stage2EvaluatedQuestions": [],
+        "answers": {
+          "urgent": {
+            "status": "accepted",
+            "thresholds": {
+              "accept": 0.8,
+              "reject": 0.2
+            },
+            "answer": {
+              "type": "noul",
+              "noul": 0.95
+            }
+          }
+        },
+        "stateStats": {
+          "charCount": 25,
+          "maxChars": 24000,
+          "includedChunks": [
+            "c1"
+          ],
+          "truncatedChunks": [],
+          "droppedChunks": []
+        },
+        "warningProviders": []
+      }
+    },
+    {
+      "name": "escalate_unresolved_only_merges_chunks",
+      "maxChars": 24000,
+      "defaultThresholds": {
+        "accept": 0.8,
+        "reject": 0.2
+      },
+      "escalateOn": [
+        "uncertain",
+        "refusal"
+      ],
+      "reEvaluate": "unresolved",
+      "questions": {
+        "urgent": {
+          "type": "noul",
+          "instructions": "Is it urgent?"
+        },
+        "team": {
+          "type": "choice",
+          "instructions": "Owner?",
+          "criteria": {
+            "billing": "Payments",
+            "infra": "Outages"
+          }
+        }
+      },
+      "stage1Providers": [
+        {
+          "name": "inline",
+          "priority": 5,
+          "required": false,
+          "behavior": "ok",
+          "chunks": [
+            {
+              "id": "summary",
+              "content": "Checkout error"
+            }
+          ]
+        }
+      ],
+      "escalateProviders": [
+        {
+          "name": "logs",
+          "priority": 20,
+          "required": false,
+          "behavior": "ok",
+          "chunks": [
+            {
+              "id": "trace-1",
+              "content": "Stripe webhook 502"
+            }
+          ]
+        }
+      ],
+      "stage1ModelAnswers": {
+        "urgent": {
+          "type": "noul",
+          "noul": 0.92
+        },
+        "team": {
+          "type": "choice",
+          "choice": "billing",
+          "probabilities": {
+            "billing": 0.55,
+            "infra": 0.45
+          },
+          "confidence": 0.55
+        }
+      },
+      "stage2ModelAnswers": {
+        "team": {
+          "type": "choice",
+          "choice": "billing",
+          "probabilities": {
+            "billing": 0.91,
+            "infra": 0.09
+          },
+          "confidence": 0.91
+        }
+      },
+      "expected": {
+        "escalated": true,
+        "stage1State": "### [inline] summary\nCheckout error",
+        "stage2State": "### [logs] trace-1\nStripe webhook 502\n\n### [inline] summary\nCheckout error",
+        "stage2EvaluatedQuestions": [
+          "team"
+        ],
+        "answers": {
+          "urgent": {
+            "status": "accepted",
+            "thresholds": {
+              "accept": 0.8,
+              "reject": 0.2
+            },
+            "answer": {
+              "type": "noul",
+              "noul": 0.92
+            }
+          },
+          "team": {
+            "status": "accepted",
+            "thresholds": {
+              "accept": 0.8,
+              "reject": 0.2
+            },
+            "answer": {
+              "type": "choice",
+              "choice": "billing",
+              "probabilities": {
+                "billing": 0.91,
+                "infra": 0.09
+              },
+              "confidence": 0.91
+            }
+          }
+        },
+        "stateStats": {
+          "charCount": 74,
+          "maxChars": 24000,
+          "includedChunks": [
+            "trace-1",
+            "summary"
+          ],
+          "truncatedChunks": [],
+          "droppedChunks": []
+        },
+        "warningProviders": []
+      }
+    },
+    {
+      "name": "escalate_all_reevaluates_entire_batch_with_optional_provider_warning",
+      "maxChars": 24000,
+      "defaultThresholds": {
+        "accept": 0.8,
+        "reject": 0.2
+      },
+      "escalateOn": [
+        "uncertain",
+        "refusal"
+      ],
+      "reEvaluate": "all",
+      "questions": {
+        "urgent": {
+          "type": "noul",
+          "instructions": "Is it urgent?"
+        },
+        "safe": {
+          "type": "noul",
+          "instructions": "Is it safe?"
+        }
+      },
+      "stage1Providers": [
+        {
+          "name": "inline",
+          "priority": 10,
+          "required": false,
+          "behavior": "ok",
+          "chunks": [
+            {
+              "id": "c1",
+              "content": "Initial note"
+            }
+          ]
+        },
+        {
+          "name": "flaky",
+          "priority": 5,
+          "required": false,
+          "behavior": "timeout",
+          "chunks": []
+        }
+      ],
+      "escalateProviders": [
+        {
+          "name": "github",
+          "priority": 15,
+          "required": false,
+          "behavior": "ok",
+          "chunks": [
+            {
+              "id": "pr-1",
+              "content": "Verified fix"
+            }
+          ]
+        }
+      ],
+      "stage1ModelAnswers": {
+        "urgent": {
+          "type": "noul",
+          "noul": 0.9
+        },
+        "safe": {
+          "type": "refusal",
+          "reason": "insufficient evidence"
+        }
+      },
+      "stage2ModelAnswers": {
+        "urgent": {
+          "type": "noul",
+          "noul": 0.1
+        },
+        "safe": {
+          "type": "noul",
+          "noul": 0.88
+        }
+      },
+      "expected": {
+        "escalated": true,
+        "stage1State": "### [inline] c1\nInitial note",
+        "stage2State": "### [github] pr-1\nVerified fix\n\n### [inline] c1\nInitial note",
+        "stage2EvaluatedQuestions": [
+          "safe",
+          "urgent"
+        ],
+        "answers": {
+          "urgent": {
+            "status": "rejected",
+            "thresholds": {
+              "accept": 0.8,
+              "reject": 0.2
+            },
+            "answer": {
+              "type": "noul",
+              "noul": 0.1
+            }
+          },
+          "safe": {
+            "status": "accepted",
+            "thresholds": {
+              "accept": 0.8,
+              "reject": 0.2
+            },
+            "answer": {
+              "type": "noul",
+              "noul": 0.88
+            }
+          }
+        },
+        "stateStats": {
+          "charCount": 60,
+          "maxChars": 24000,
+          "includedChunks": [
+            "pr-1",
+            "c1"
+          ],
+          "truncatedChunks": [],
+          "droppedChunks": []
+        },
+        "warningProviders": [
+          "flaky"
+        ]
+      }
+    },
+    {
+      "name": "required_provider_failure_aborts",
+      "maxChars": 24000,
+      "defaultThresholds": {
+        "accept": 0.8,
+        "reject": 0.2
+      },
+      "escalateOn": [
+        "uncertain",
+        "refusal"
+      ],
+      "reEvaluate": "unresolved",
+      "questions": {
+        "urgent": {
+          "type": "noul",
+          "instructions": "Is it urgent?"
+        }
+      },
+      "stage1Providers": [
+        {
+          "name": "critical_db",
+          "priority": 10,
+          "required": true,
+          "behavior": "error",
+          "chunks": []
+        }
+      ],
+      "escalateProviders": [],
+      "stage1ModelAnswers": {
+        "urgent": {
+          "type": "noul",
+          "noul": 0.9
+        }
+      },
+      "stage2ModelAnswers": {},
+      "expectedError": "required_provider_failed"
+    }
+  ]
+}
