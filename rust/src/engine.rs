@@ -1,21 +1,26 @@
-use crate::*;
-use serde_json::Value;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
+use crate::{
+    Decision, DecisionStatus, DecisionTrace, Error, InlineProvider, Map, ModelAdapter, ModelInput,
+    Provider, Questions, Request, RoutedAnswer, StateBudget, Thresholds, compute_input_hash, pack,
+    replay::build_trace,
+    route,
+    runner::{RunState, collect, elapsed_ms},
+    validate_questions,
 };
-use tokio::{task::JoinSet, time::timeout};
-#[derive(serde::Deserialize, PartialEq)]
+use std::{sync::Arc, time::Instant};
+
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ReEvaluate {
     All,
     Unresolved,
 }
+
 pub struct EscalationConfig {
     pub escalate_providers: Vec<Arc<dyn Provider>>,
     pub escalate_on: Vec<DecisionStatus>,
     pub re_evaluate: ReEvaluate,
 }
+
 impl Default for EscalationConfig {
     fn default() -> Self {
         Self {
@@ -25,6 +30,7 @@ impl Default for EscalationConfig {
         }
     }
 }
+
 pub struct DecisionEngine {
     pub adapter: Arc<dyn ModelAdapter>,
     pub providers: Vec<Arc<dyn Provider>>,
@@ -34,103 +40,61 @@ pub struct DecisionEngine {
     pub trace_sink: Option<Arc<dyn Fn(DecisionTrace) + Send + Sync>>,
     pub include_raw_state_in_trace: bool,
 }
-fn elapsed(t: Instant) -> u64 {
-    t.elapsed().as_millis() as u64
-}
-async fn collect(
-    providers: &[Arc<dyn Provider>],
-    input: &Value,
-    stage: u8,
-    meta: &mut Metadata,
-    sources: &mut Vec<Source>,
-) -> Result<(), Error> {
-    let mut jobs = JoinSet::new();
-    for (i, p) in providers.iter().enumerate() {
-        let p = p.clone();
-        let input = input.clone();
-        jobs.spawn(async move {
-            let c = p.config().clone();
-            let start = Instant::now();
-            let result = timeout(Duration::from_millis(c.timeout_ms), p.fetch(input))
-                .await
-                .unwrap_or(Err(Error::Timeout))
-                .and_then(|chunks| {
-                    if chunks.iter().any(|x| x.id.trim().is_empty()) {
-                        Err(Error::Provider("empty chunk id".into()))
-                    } else {
-                        Ok(chunks)
-                    }
-                });
-            (i, c, result, elapsed(start))
-        });
-    }
-    let mut ordered = Vec::new();
-    while let Some(job) = jobs.join_next().await {
-        let row = job.map_err(|_| Error::Provider("provider task failed".into()))?;
-        if row.1.required
-            && let Err(e) = &row.2
-        {
-            return Err(if matches!(e, Error::Timeout) {
-                Error::Timeout
-            } else {
-                Error::Required(row.1.name)
-            });
-        }
-        ordered.push(row)
-    }
-    ordered.sort_by_key(|row| row.0);
-    for (_, c, result, latency_ms) in ordered {
-        let mut stat = ProviderStat {
-            name: c.name.clone(),
-            stage,
-            status: "ok".into(),
-            chunk_count: 0,
-            latency_ms,
-            error: None,
-        };
-        match result {
-            Ok(chunks) => {
-                stat.chunk_count = chunks.len();
-                sources.push(Source {
-                    name: c.name,
-                    priority: c.priority,
-                    chunks,
-                })
-            }
-            Err(e) => {
-                stat.status = if matches!(e, Error::Timeout) {
-                    "timeout"
-                } else {
-                    "error"
-                }
-                .into();
-                stat.error = Some(e.to_string());
-                meta.warnings.push(ProviderWarning {
-                    provider: c.name,
-                    stage,
-                    code: stat.status.clone(),
-                    message: e.to_string(),
-                })
-            }
-        }
-        meta.provider_stats.push(stat)
-    }
-    Ok(())
-}
+
 impl DecisionEngine {
     pub fn new(adapter: Arc<dyn ModelAdapter>) -> Self {
         Self {
             adapter,
             providers: vec![],
             state_budget: StateBudget::default(),
-            thresholds: Default::default(),
-            escalation: Default::default(),
+            thresholds: Thresholds::default(),
+            escalation: EscalationConfig::default(),
             trace_sink: None,
             include_raw_state_in_trace: false,
         }
     }
-    pub async fn decide(&self, r: Request) -> Result<Decision, Error> {
-        let start = Instant::now();
+
+    async fn run_stage(
+        &self,
+        providers: &[Arc<dyn Provider>],
+        request: &Request,
+        stage: u8,
+        questions: &Questions,
+        max_chars: usize,
+        run: &mut RunState,
+    ) -> Result<(String, String, bool, Map<RoutedAnswer>), Error> {
+        collect(
+            providers,
+            &request.input,
+            stage,
+            &mut run.meta,
+            &mut run.sources,
+        )
+        .await?;
+        let (state, stats) = pack(&run.sources, max_chars)?;
+        run.meta.state_stats = stats;
+        let wire_questions = questions
+            .iter()
+            .map(|(k, q)| (k.clone(), q.wire()))
+            .collect();
+        let output = self
+            .adapter
+            .decide(ModelInput {
+                state: state.clone(),
+                questions: wire_questions,
+                model: request.model.clone(),
+            })
+            .await?;
+        let routed = route(
+            questions,
+            output.answers,
+            self.thresholds,
+            request.thresholds,
+        )?;
+        Ok((state, output.model, output.calibrated, routed))
+    }
+
+    fn validate_request(&self, r: &Request) -> Result<StateBudget, Error> {
         validate_questions(&r.questions)?;
         let budget = r.state_budget.unwrap_or(self.state_budget);
         if budget.max_chars == 0 {
@@ -139,11 +103,10 @@ impl DecisionEngine {
         if r.chunks.iter().any(|c| c.id.trim().is_empty()) {
             return Err(Error::Invalid("invalid_chunk"));
         }
-        let esc = &self.escalation;
         if self
             .providers
             .iter()
-            .chain(&esc.escalate_providers)
+            .chain(&self.escalation.escalate_providers)
             .any(|p| p.config().name.trim().is_empty())
         {
             return Err(Error::Invalid("invalid_provider"));
@@ -154,93 +117,75 @@ impl DecisionEngine {
                 .resolve(q.thresholds)
                 .validate()?;
         }
+        Ok(budget)
+    }
+
+    pub async fn decide(&self, r: Request) -> Result<Decision, Error> {
+        let start = Instant::now();
+        let budget = self.validate_request(&r)?;
         let mut providers = self.providers.clone();
         if !r.chunks.is_empty() {
-            let mut p = InlineProvider::new(r.chunks);
+            let mut p = InlineProvider::new(r.chunks.clone());
             p.config.name = "request".into();
             providers.push(Arc::new(p));
         }
-        let mut meta = Metadata::default();
-        let mut sources = vec![];
-        let mut questions = r.questions.clone();
-        let mut answers = Map::new();
-        let mut calibrated = true;
-        let (state, model) = loop {
-            let t = Instant::now();
-            collect(
-                if meta.escalated {
-                    &esc.escalate_providers
-                } else {
-                    &providers
-                },
-                &r.input,
-                if meta.escalated { 2 } else { 1 },
-                &mut meta,
-                &mut sources,
-            )
+        let mut run = RunState::default();
+        let esc = &self.escalation;
+
+        let s1_start = Instant::now();
+        let (mut state, mut model, mut calibrated, mut answers) = self
+            .run_stage(&providers, &r, 1, &r.questions, budget.max_chars, &mut run)
             .await?;
-            let (state, stats) = pack(&sources, budget.max_chars)?;
-            meta.state_stats = stats;
-            let output = self
-                .adapter
-                .decide(ModelInput {
-                    state: state.clone(),
-                    questions: questions
-                        .iter()
-                        .map(|(k, q)| (k.clone(), q.wire()))
-                        .collect(),
-                    model: r.model.clone(),
-                })
+        run.meta.stage1_latency_ms = elapsed_ms(s1_start);
+
+        let unresolved: Questions = r
+            .questions
+            .iter()
+            .filter(|(k, _)| esc.escalate_on.contains(&answers[*k].status))
+            .map(|(k, q)| (k.clone(), q.clone()))
+            .collect();
+
+        if !esc.escalate_providers.is_empty() && !unresolved.is_empty() {
+            let s2_start = Instant::now();
+            let s2_questions = match esc.re_evaluate {
+                ReEvaluate::All => &r.questions,
+                ReEvaluate::Unresolved => &unresolved,
+            };
+            let full_reeval =
+                esc.re_evaluate == ReEvaluate::All || s2_questions.len() == r.questions.len();
+            let (s2_state, s2_model, s2_calibrated, s2_answers) = self
+                .run_stage(
+                    &esc.escalate_providers,
+                    &r,
+                    2,
+                    s2_questions,
+                    budget.max_chars,
+                    &mut run,
+                )
                 .await?;
-            calibrated &= output.calibrated;
-            answers.extend(route(
-                &questions,
-                output.answers,
-                self.thresholds,
-                r.thresholds,
-            )?);
-            if meta.escalated {
-                meta.stage2_latency_ms = Some(elapsed(t));
-                break (state, output.model);
-            }
-            meta.stage1_latency_ms = elapsed(t);
-            if esc.escalate_providers.is_empty()
-                || !answers
-                    .values()
-                    .any(|a| esc.escalate_on.contains(&a.status))
-            {
-                break (state, output.model);
-            }
-            if esc.re_evaluate == ReEvaluate::Unresolved {
-                questions.retain(|k, _| esc.escalate_on.contains(&answers[k].status))
-            }
-            meta.escalated = true;
-        };
+            calibrated = if full_reeval {
+                s2_calibrated
+            } else {
+                calibrated && s2_calibrated
+            };
+            answers.extend(s2_answers);
+            model = s2_model;
+            state = s2_state;
+            run.meta.escalated = true;
+            run.meta.stage2_latency_ms = Some(elapsed_ms(s2_start));
+        }
+
+        let mut meta = run.meta;
         meta.input_hash = compute_input_hash(&state, &r.questions);
-        meta.latency_ms = elapsed(start);
+        meta.latency_ms = elapsed_ms(start);
         if let Some(sink) = &self.trace_sink {
-            sink(DecisionTrace {
-                trace_version: "0.1".into(),
-                timestamp: time::OffsetDateTime::now_utc()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap(),
-                model: model.clone(),
+            sink(build_trace(
+                &model,
                 calibrated,
-                answers: answers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.answer.clone()))
-                    .collect(),
-                metadata: TraceMetadata {
-                    input_hash: meta.input_hash.clone(),
-                    escalated: meta.escalated,
-                    latency_ms: meta.latency_ms,
-                    stage1_latency_ms: meta.stage1_latency_ms,
-                    stage2_latency_ms: meta.stage2_latency_ms,
-                    state_stats: meta.state_stats.clone(),
-                    provider_stats: meta.provider_stats.clone(),
-                },
-                state: self.include_raw_state_in_trace.then_some(state),
-            })
+                &answers,
+                &meta,
+                self.include_raw_state_in_trace.then_some(state),
+            ));
         }
         Ok(Decision {
             model,
