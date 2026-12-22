@@ -134,7 +134,7 @@ func htmlText(s string) string {
 		}
 		name := strings.TrimPrefix(token[1:], "/")
 		name = strings.ToLower(name[:strings.IndexAny(name, " />\t\f")])
-		if end := hiddenEnd[name]; end != nil && token[1] != '/' {
+		if end := hiddenEnd[name]; end != nil && token[1] != '/' && !strings.HasSuffix(token, "/>") {
 			closeTag := end.FindStringIndex(s)
 			if closeTag == nil {
 				break
@@ -233,23 +233,97 @@ func GitHubProvider(c GitHubConfig) Provider {
 		if token := cmp.Or(c.Token, os.Getenv("GITHUB_TOKEN")); token != "" {
 			h["Authorization"] = "Bearer " + token
 		}
-		b, _, err := get(ctx, HTTPConfig{URL: endpoint, Headers: h, Client: c.Client})
-		if err != nil {
-			return nil, err
+		fetch := func(suffix string, dest any) error {
+			b, _, err := get(ctx, HTTPConfig{URL: endpoint + suffix, Headers: h, Client: c.Client})
+			if err != nil {
+				return err
+			}
+			return json.Unmarshal(b, dest)
 		}
-		if strings.HasSuffix(id, "#readme") {
+		var content strings.Builder
+		switch {
+		case strings.HasSuffix(id, "#readme"):
 			var file struct{ Content, Encoding string }
-			if err = json.Unmarshal(b, &file); err != nil {
+			if err := fetch("", &file); err != nil {
 				return nil, err
 			}
-			b = []byte(file.Content)
 			if file.Encoding == "base64" {
-				b, err = base64.StdEncoding.DecodeString(file.Content)
+				b, err := base64.StdEncoding.DecodeString(file.Content)
 				if err != nil {
 					return nil, err
 				}
+				content.Write(b)
+			} else {
+				content.WriteString(file.Content)
+			}
+		case strings.HasSuffix(id, "#repo"):
+			var repo struct {
+				FullName              string `json:"full_name"`
+				Description, Language string
+				Stars                 *int   `json:"stargazers_count"`
+				Branch                string `json:"default_branch"`
+			}
+			if err := fetch("", &repo); err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(&content, "# %s", repo.FullName)
+			if repo.Description != "" {
+				fmt.Fprintf(&content, "\n\n%s", repo.Description)
+			}
+			var fields []string
+			if repo.Language != "" {
+				fields = append(fields, "Language: "+repo.Language)
+			}
+			if repo.Stars != nil {
+				fields = append(fields, "Stars: "+strconv.Itoa(*repo.Stars))
+			}
+			if repo.Branch != "" {
+				fields = append(fields, "Default branch: "+repo.Branch)
+			}
+			if len(fields) > 0 {
+				content.WriteString("\n\n- " + strings.Join(fields, "\n- "))
+			}
+		default:
+			var item struct {
+				Title, Body  string
+				Comments     int
+				ChangedFiles int `json:"changed_files"`
+			}
+			if err := fetch("", &item); err != nil {
+				return nil, err
+			}
+			fmt.Fprintf(&content, "# %s\n\n%s", item.Title, item.Body)
+			if strings.Contains(id, "#issue-") && item.Comments > 0 {
+				var comments []struct {
+					User struct{ Login string }
+					Body string
+				}
+				if err := fetch("/comments", &comments); err != nil {
+					return nil, err
+				}
+				if len(comments) > 0 {
+					content.WriteString("\n\n## Comments\n")
+				}
+				for _, comment := range comments {
+					fmt.Fprintf(&content, "\n- %s: %s", comment.User.Login, comment.Body)
+				}
+			}
+			if strings.Contains(id, "#pr-") && item.ChangedFiles > 0 {
+				var files []struct {
+					Filename, Status     string
+					Additions, Deletions int
+				}
+				if err := fetch("/files", &files); err != nil {
+					return nil, err
+				}
+				if len(files) > 0 {
+					content.WriteString("\n\n## Files\n")
+				}
+				for _, file := range files {
+					fmt.Fprintf(&content, "\n- %s (%s, +%d/-%d)", file.Filename, file.Status, file.Additions, file.Deletions)
+				}
 			}
 		}
-		return []ContextChunk{{ID: id, Content: string(b)}}, nil
+		return []ContextChunk{{ID: id, Content: content.String()}}, nil
 	})
 }

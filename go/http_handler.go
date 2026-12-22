@@ -45,6 +45,9 @@ func (e Engine) Handler(opts ...HandlerOption) http.Handler {
 		}
 		var req struct {
 			Request
+			StateBudget struct {
+				MaxChars *int `json:"maxChars"`
+			} `json:"stateBudget"`
 			Chunks []struct {
 				ID       *string           `json:"id"`
 				Content  *string           `json:"content"`
@@ -55,6 +58,9 @@ func (e Engine) Handler(opts ...HandlerOption) http.Handler {
 		if json.Unmarshal(b, &req) != nil {
 			fail(422, "invalid_request", "invalid request fields")
 			return
+		}
+		if maxChars := req.StateBudget.MaxChars; maxChars != nil {
+			req.Request.StateBudget = &StateBudget{MaxChars: *maxChars}
 		}
 		for _, chunk := range req.Chunks {
 			if chunk.ID == nil || chunk.Content == nil {

@@ -77,17 +77,22 @@ func expand(ctx context.Context, base fs.FS, pattern string, paths map[string]bo
 }
 func FilesProvider(c FilesConfig) Provider {
 	return NewProvider(config(c.ProviderConfig, "files", 5*time.Second), func(ctx context.Context, _ any) ([]ContextChunk, error) {
-		root, err := os.OpenRoot(cmp.Or(c.BaseDir, "."))
-		if err != nil {
-			return nil, err
+		stat, open := os.Stat, os.Open
+		base := os.DirFS(".")
+		if c.BaseDir != "" {
+			root, err := os.OpenRoot(c.BaseDir)
+			if err != nil {
+				return nil, err
+			}
+			defer root.Close()
+			stat, open, base = root.Stat, root.Open, root.FS()
 		}
-		defer root.Close()
 		paths := map[string]bool{}
 		for _, p := range c.Paths {
-			if !filepath.IsLocal(p) {
+			if (c.BaseDir != "" || strings.ContainsAny(p, "*?[")) && !filepath.IsLocal(p) {
 				return nil, fmt.Errorf("path outside base directory: %s", p)
 			}
-			if err = expand(ctx, root.FS(), filepath.ToSlash(filepath.Clean(p)), paths); err != nil {
+			if err := expand(ctx, base, filepath.ToSlash(filepath.Clean(p)), paths); err != nil {
 				return nil, err
 			}
 		}
@@ -96,14 +101,14 @@ func FilesProvider(c FilesConfig) Provider {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			info, err := root.Stat(name)
+			info, err := stat(name)
 			if err != nil {
 				return nil, err
 			}
 			if !info.Mode().IsRegular() {
 				continue
 			}
-			f, err := root.Open(name)
+			f, err := open(name)
 			if err != nil {
 				return nil, err
 			}

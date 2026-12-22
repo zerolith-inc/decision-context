@@ -150,7 +150,7 @@ func parseAnswer(b json.RawMessage, q Question) (RawAnswer, error) {
 		Type, Choice, Reason    string
 		Refusal                 any
 		Noul, Confidence, Score *float64
-		Probabilities, Scores   map[string]float64
+		Probabilities, Scores   map[string]*float64
 	}
 	var a RawAnswer
 	if err := json.Unmarshal(b, &w); err != nil {
@@ -171,12 +171,20 @@ func parseAnswer(b json.RawMessage, q Question) (RawAnswer, error) {
 		a.Noul = clamp(*w.Noul)
 		return a, nil
 	}
-	probs := w.Probabilities
-	if probs == nil {
-		probs = w.Scores
+	values := w.Probabilities
+	if values == nil {
+		values = w.Scores
 	}
-	if len(probs) == 0 {
+	if len(values) == 0 {
 		return a, errors.New("missing probabilities")
+	}
+	probs := make(map[string]float64, len(values))
+	for key, v := range values {
+		if v == nil || !probability(*v) {
+			return a, errors.New("invalid probability")
+		}
+		probs[key] = *v
+		a.Confidence = max(a.Confidence, *v)
 	}
 	criteria, _ := q.criteria()
 	switch options := criteria.(type) {
@@ -194,23 +202,15 @@ func parseAnswer(b json.RawMessage, q Question) (RawAnswer, error) {
 			probs = indexed
 		}
 	case map[string]*string:
-		if _, ok := options[w.Choice]; !ok {
-			return a, errors.New("invalid choice")
-		}
-		for key := range probs {
-			if _, ok := options[key]; !ok {
-				return a, errors.New("invalid choice probability key")
-			}
+		if !validChoice(options, w.Choice, probs) {
+			return a, errors.New("invalid choice or probability key")
 		}
 	}
 	a.Probabilities = probs
-	for _, v := range probs {
-		a.Confidence = max(a.Confidence, v)
-	}
 	if w.Confidence != nil {
 		a.Confidence = *w.Confidence
 	}
-	a.Confidence = clamp(a.Confidence)
+
 	if q.Type == "score" {
 		if w.Score == nil {
 			return a, errors.New("missing score")

@@ -81,12 +81,54 @@ func retryableAdapterError(err error) bool {
 func verify(qs Questions, out AdapterOutput) error {
 	for k, q := range qs {
 		a, ok := out.Answers[k]
-		if !ok || a.Type != q.Type && a.Type != "refusal" {
+		if !ok || !validAnswer(q, a) {
 			return fmt.Errorf("adapter protocol: missing or invalid answer for %q", k)
 		}
 	}
 	return nil
 }
+func probability(v float64) bool { return v >= 0 && v <= 1 }
+
+func validAnswer(q Question, a RawAnswer) bool {
+	if a.Type == "refusal" {
+		return true
+	}
+	if a.Type != q.Type {
+		return false
+	}
+	if a.Type == "noul" {
+		return probability(a.Noul)
+	}
+	if !probability(a.Confidence) || len(a.Probabilities) == 0 {
+		return false
+	}
+	for _, v := range a.Probabilities {
+		if !probability(v) {
+			return false
+		}
+	}
+	criteria, _ := q.criteria()
+	switch options := criteria.(type) {
+	case []string:
+		return a.Score >= 0 && a.Score <= float64(len(options)-1) && allScoreIndexes(a.Probabilities, len(options))
+	case map[string]*string:
+		return validChoice(options, a.Choice, a.Probabilities)
+	}
+	return false
+}
+
+func validChoice(options map[string]*string, choice string, probs map[string]float64) bool {
+	if _, ok := options[choice]; !ok {
+		return false
+	}
+	for key := range probs {
+		if _, ok := options[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func sanitize(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 32 && r != '\t' && r != '\n' && r != '\r' || r >= 127 && r <= 159 || r >= 0xfdd0 && r <= 0xfdef || r == 0xfffe || r == 0xffff {

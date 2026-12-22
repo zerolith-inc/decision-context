@@ -83,7 +83,10 @@ func chatResponse(b []byte, out *AdapterOutput) ([]byte, string, error) {
 	}
 	s := strings.TrimSpace(c.Message.Content)
 	if strings.HasPrefix(s, "```") {
-		s = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(s, "```"), "json"), "```")
+		s = strings.TrimSpace(strings.TrimSuffix(s[3:], "```"))
+		if len(s) >= 4 && strings.EqualFold(s[:4], "json") {
+			s = s[4:]
+		}
 	}
 	return []byte(s), "", nil
 }
