@@ -1,0 +1,269 @@
+{
+  "version": "0.1",
+  "cases": [
+    {
+      "name": "empty_chunks",
+      "maxChars": 24000,
+      "providers": [
+        {
+          "name": "inline",
+          "priority": 0,
+          "chunks": []
+        }
+      ],
+      "expected": {
+        "state": "",
+        "charCount": 0,
+        "includedChunks": [],
+        "truncatedChunks": [],
+        "droppedChunks": []
+      }
+    },
+    {
+      "name": "priority_inheritance_and_override",
+      "maxChars": 24000,
+      "providers": [
+        {
+          "name": "low_prov",
+          "priority": -5,
+          "chunks": [
+            {
+              "id": "neg-inherited",
+              "content": "lowest"
+            },
+            {
+              "id": "boosted",
+              "content": "jumped to top",
+              "priority": 20
+            }
+          ]
+        },
+        {
+          "name": "mid_prov",
+          "priority": 10,
+          "chunks": [
+            {
+              "id": "mid-a",
+              "content": "first mid"
+            },
+            {
+              "id": "mid-b",
+              "content": "second mid"
+            }
+          ]
+        },
+        {
+          "name": "tie_prov",
+          "priority": 10,
+          "chunks": [
+            {
+              "id": "mid-c",
+              "content": "later provider same priority"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "state": "### [low_prov] boosted\njumped to top\n\n### [mid_prov] mid-a\nfirst mid\n\n### [mid_prov] mid-b\nsecond mid\n\n### [tie_prov] mid-c\nlater provider same priority\n\n### [low_prov] neg-inherited\nlowest",
+        "charCount": 189,
+        "includedChunks": [
+          "boosted",
+          "mid-a",
+          "mid-b",
+          "mid-c",
+          "neg-inherited"
+        ],
+        "truncatedChunks": [],
+        "droppedChunks": []
+      }
+    },
+    {
+      "name": "dedup_higher_priority_and_tie_first_wins",
+      "maxChars": 24000,
+      "providers": [
+        {
+          "name": "prov_a",
+          "priority": 5,
+          "chunks": [
+            {
+              "id": "shared-upgrade",
+              "content": "old version"
+            },
+            {
+              "id": "shared-tie",
+              "content": "first wins"
+            },
+            {
+              "id": "shared-tie",
+              "content": "second same provider ignored"
+            }
+          ]
+        },
+        {
+          "name": "prov_b",
+          "priority": 5,
+          "chunks": [
+            {
+              "id": "shared-upgrade",
+              "content": "upgraded version",
+              "priority": 15
+            },
+            {
+              "id": "shared-tie",
+              "content": "later provider ignored"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "state": "### [prov_b] shared-upgrade\nupgraded version\n\n### [prov_a] shared-tie\nfirst wins",
+        "charCount": 80,
+        "includedChunks": [
+          "shared-upgrade",
+          "shared-tie"
+        ],
+        "truncatedChunks": [],
+        "droppedChunks": []
+      }
+    },
+    {
+      "name": "metadata_sort_and_newline_normalization",
+      "maxChars": 24000,
+      "providers": [
+        {
+          "name": "http\nfeed",
+          "priority": 0,
+          "chunks": [
+            {
+              "id": "doc\r\n1",
+              "content": "line1\r\nline2\rline3\nline4",
+              "metadata": {
+                "zeta": "last\r\nval",
+                "alpha": "first\nval",
+                "Beta": "upper-before-lower"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "state": "### [http feed] doc 1\nBeta: upper-before-lower\nalpha: first val\nzeta: last val\nline1\nline2\nline3\nline4",
+        "charCount": 102,
+        "includedChunks": [
+          "doc\r\n1"
+        ],
+        "truncatedChunks": [],
+        "droppedChunks": []
+      }
+    },
+    {
+      "name": "unicode_codepoint_truncation",
+      "maxChars": 38,
+      "providers": [
+        {
+          "name": "inline",
+          "priority": 0,
+          "chunks": [
+            {
+              "id": "u1",
+              "content": "請求エラー🚀詳細データです。さらに長いテキストが続きます。"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "state": "### [inline] u1\n請求エラー🚀詳\n...[truncated]",
+        "charCount": 38,
+        "includedChunks": [],
+        "truncatedChunks": [
+          "u1"
+        ],
+        "droppedChunks": []
+      }
+    },
+    {
+      "name": "truncation_exact_min_boundary",
+      "maxChars": 42,
+      "providers": [
+        {
+          "name": "a",
+          "priority": 10,
+          "chunks": [
+            {
+              "id": "c1",
+              "content": "ok"
+            },
+            {
+              "id": "c2",
+              "content": "this body is way too long to fit completely"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "state": "### [a] c1\nok\n\n### [a] c2\nt\n...[truncated]",
+        "charCount": 42,
+        "includedChunks": [
+          "c1"
+        ],
+        "truncatedChunks": [
+          "c2"
+        ],
+        "droppedChunks": []
+      }
+    },
+    {
+      "name": "drop_then_pack_smaller_subsequent_chunk",
+      "maxChars": 41,
+      "providers": [
+        {
+          "name": "a",
+          "priority": 10,
+          "chunks": [
+            {
+              "id": "c1",
+              "content": "ok"
+            },
+            {
+              "id": "c2",
+              "content": "this body is way too long to fit completely"
+            },
+            {
+              "id": "s",
+              "content": "tiny"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "state": "### [a] c1\nok\n\n### [a] s\ntiny",
+        "charCount": 29,
+        "includedChunks": [
+          "c1",
+          "s"
+        ],
+        "truncatedChunks": [],
+        "droppedChunks": [
+          "c2"
+        ]
+      }
+    },
+    {
+      "name": "invalid_budget_zero",
+      "maxChars": 0,
+      "providers": [
+        {
+          "name": "inline",
+          "priority": 0,
+          "chunks": [
+            {
+              "id": "c1",
+              "content": "x"
+            }
+          ]
+        }
+      ],
+      "expectedError": "invalid_budget"
+    }
+  ]
+}

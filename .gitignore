@@ -1,0 +1,26 @@
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# TypeScript / Node
+ts/node_modules/
+ts/dist/
+ts/*.tsbuildinfo
+
+# Python
+py/.venv/
+py/__pycache__/
+py/.pytest_cache/
+py/.mypy_cache/
+py/.ruff_cache/
+py/dist/
+*.pyc
+
+# Rust
+rust/target/
+
+# Go
+go/coverage.out

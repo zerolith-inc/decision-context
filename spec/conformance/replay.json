@@ -1,0 +1,527 @@
+{
+  "version": "0.1",
+  "hashCases": [
+    {
+      "name": "html_chars_and_unicode_and_local_thresholds_ignored",
+      "state": "### [inline] c1\n<script>a & b > c</script> 日本語🚀",
+      "questions": {
+        "b_choice": {
+          "type": "choice",
+          "instructions": "Pick <one> & check",
+          "criteria": {
+            "z": "last",
+            "a": "",
+            "m": "mid"
+          },
+          "thresholds": {
+            "accept": 0.9,
+            "reject": 0.1
+          }
+        },
+        "a_noul": {
+          "type": "noul",
+          "instructions": "Urgent?"
+        },
+        "c_score": {
+          "type": "score",
+          "instructions": null,
+          "criteria": [
+            "Low",
+            "High"
+          ]
+        }
+      },
+      "expectedInputHash": "59e5513d08d8260ce8171a3e8227eb195aa066c6a2262f3b18af1e5e66e47637"
+    },
+    {
+      "name": "noul_with_explicit_criteria",
+      "state": "### [inline] doc\nSimple text",
+      "questions": {
+        "approve": {
+          "type": "noul",
+          "instructions": "Approve PR?",
+          "criteria": {
+            "true": "Tests pass",
+            "false": "Tests fail"
+          }
+        }
+      },
+      "expectedInputHash": "dcaece2037bfe74c4cc8e04df7d94e28b1a162d5f27499753e6b5fa770167b0f"
+    }
+  ],
+  "replayCases": [
+    {
+      "name": "empty_traces",
+      "thresholds": {
+        "accept": 0.8,
+        "reject": 0.2
+      },
+      "traces": [],
+      "expected": {
+        "thresholds": {
+          "accept": 0.8,
+          "reject": 0.2
+        },
+        "totalTraces": 0,
+        "uncalibratedTraces": 0,
+        "totalAnswers": 0,
+        "counts": {
+          "accepted": 0,
+          "rejected": 0,
+          "uncertain": 0,
+          "refusal": 0
+        },
+        "rates": {
+          "accepted": 0.0,
+          "rejected": 0.0,
+          "uncertain": 0.0,
+          "refusal": 0.0
+        },
+        "byQuestion": {}
+      }
+    },
+    {
+      "name": "mixed_calibrated_and_uncalibrated_default_thresholds",
+      "thresholds": {
+        "accept": 0.8,
+        "reject": 0.2
+      },
+      "traces": [
+        {
+          "traceVersion": "0.1",
+          "timestamp": "2026-12-22T14:30:00.000Z",
+          "inputHash": "59e5513d08d8260ce8171a3e8227eb195aa066c6a2262f3b18af1e5e66e47637",
+          "model": "jev-latest",
+          "calibrated": true,
+          "escalated": false,
+          "stateStats": {
+            "charCount": 42,
+            "maxChars": 24000,
+            "includedChunks": [
+              "c1"
+            ],
+            "truncatedChunks": [],
+            "droppedChunks": []
+          },
+          "providerStats": [
+            {
+              "name": "inline",
+              "stage": 1,
+              "status": "ok",
+              "chunkCount": 1,
+              "latencyMs": 1
+            }
+          ],
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.91
+            },
+            "team": {
+              "type": "choice",
+              "choice": "billing",
+              "probabilities": {
+                "billing": 0.72,
+                "infra": 0.28
+              },
+              "confidence": 0.72
+            }
+          },
+          "latencyMs": 80,
+          "stage1LatencyMs": 80,
+          "stage2LatencyMs": null
+        },
+        {
+          "traceVersion": "0.1",
+          "timestamp": "2026-12-22T14:31:00.000Z",
+          "inputHash": "dcaece2037bfe74c4cc8e04df7d94e28b1a162d5f27499753e6b5fa770167b0f",
+          "model": "gpt-4o-mini",
+          "calibrated": false,
+          "escalated": false,
+          "stateStats": {
+            "charCount": 30,
+            "maxChars": 24000,
+            "includedChunks": [
+              "doc"
+            ],
+            "truncatedChunks": [],
+            "droppedChunks": []
+          },
+          "providerStats": [
+            {
+              "name": "inline",
+              "stage": 1,
+              "status": "ok",
+              "chunkCount": 1,
+              "latencyMs": 2
+            }
+          ],
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.12
+            },
+            "team": {
+              "type": "refusal",
+              "reason": "insufficient data"
+            },
+            "severity": {
+              "type": "score",
+              "score": 1.8,
+              "probabilities": {
+                "0": 0.05,
+                "1": 0.1,
+                "2": 0.85
+              },
+              "confidence": 0.85
+            }
+          },
+          "latencyMs": 420,
+          "stage1LatencyMs": 420,
+          "stage2LatencyMs": null
+        }
+      ],
+      "expected": {
+        "thresholds": {
+          "accept": 0.8,
+          "reject": 0.2
+        },
+        "totalTraces": 2,
+        "uncalibratedTraces": 1,
+        "totalAnswers": 5,
+        "counts": {
+          "accepted": 2,
+          "rejected": 1,
+          "uncertain": 1,
+          "refusal": 1
+        },
+        "rates": {
+          "accepted": 0.4,
+          "rejected": 0.2,
+          "uncertain": 0.2,
+          "refusal": 0.2
+        },
+        "byQuestion": {
+          "severity": {
+            "total": 1,
+            "counts": {
+              "accepted": 1,
+              "rejected": 0,
+              "uncertain": 0,
+              "refusal": 0
+            },
+            "rates": {
+              "accepted": 1.0,
+              "rejected": 0.0,
+              "uncertain": 0.0,
+              "refusal": 0.0
+            }
+          },
+          "team": {
+            "total": 2,
+            "counts": {
+              "accepted": 0,
+              "rejected": 0,
+              "uncertain": 1,
+              "refusal": 1
+            },
+            "rates": {
+              "accepted": 0.0,
+              "rejected": 0.0,
+              "uncertain": 0.5,
+              "refusal": 0.5
+            }
+          },
+          "urgent": {
+            "total": 2,
+            "counts": {
+              "accepted": 1,
+              "rejected": 1,
+              "uncertain": 0,
+              "refusal": 0
+            },
+            "rates": {
+              "accepted": 0.5,
+              "rejected": 0.5,
+              "uncertain": 0.0,
+              "refusal": 0.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "stricter_thresholds_shift_distributions",
+      "thresholds": {
+        "accept": 0.9,
+        "reject": 0.1
+      },
+      "traces": [
+        {
+          "traceVersion": "0.1",
+          "timestamp": "2026-12-22T14:30:00.000Z",
+          "inputHash": "59e5513d08d8260ce8171a3e8227eb195aa066c6a2262f3b18af1e5e66e47637",
+          "model": "jev-latest",
+          "calibrated": true,
+          "escalated": false,
+          "stateStats": {
+            "charCount": 42,
+            "maxChars": 24000,
+            "includedChunks": [
+              "c1"
+            ],
+            "truncatedChunks": [],
+            "droppedChunks": []
+          },
+          "providerStats": [
+            {
+              "name": "inline",
+              "stage": 1,
+              "status": "ok",
+              "chunkCount": 1,
+              "latencyMs": 1
+            }
+          ],
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.91
+            },
+            "team": {
+              "type": "choice",
+              "choice": "billing",
+              "probabilities": {
+                "billing": 0.72,
+                "infra": 0.28
+              },
+              "confidence": 0.72
+            }
+          },
+          "latencyMs": 80,
+          "stage1LatencyMs": 80,
+          "stage2LatencyMs": null
+        },
+        {
+          "traceVersion": "0.1",
+          "timestamp": "2026-12-22T14:31:00.000Z",
+          "inputHash": "dcaece2037bfe74c4cc8e04df7d94e28b1a162d5f27499753e6b5fa770167b0f",
+          "model": "gpt-4o-mini",
+          "calibrated": false,
+          "escalated": false,
+          "stateStats": {
+            "charCount": 30,
+            "maxChars": 24000,
+            "includedChunks": [
+              "doc"
+            ],
+            "truncatedChunks": [],
+            "droppedChunks": []
+          },
+          "providerStats": [
+            {
+              "name": "inline",
+              "stage": 1,
+              "status": "ok",
+              "chunkCount": 1,
+              "latencyMs": 2
+            }
+          ],
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.12
+            },
+            "team": {
+              "type": "refusal",
+              "reason": "insufficient data"
+            },
+            "severity": {
+              "type": "score",
+              "score": 1.8,
+              "probabilities": {
+                "0": 0.05,
+                "1": 0.1,
+                "2": 0.85
+              },
+              "confidence": 0.85
+            }
+          },
+          "latencyMs": 420,
+          "stage1LatencyMs": 420,
+          "stage2LatencyMs": null
+        }
+      ],
+      "expected": {
+        "thresholds": {
+          "accept": 0.9,
+          "reject": 0.1
+        },
+        "totalTraces": 2,
+        "uncalibratedTraces": 1,
+        "totalAnswers": 5,
+        "counts": {
+          "accepted": 1,
+          "rejected": 0,
+          "uncertain": 3,
+          "refusal": 1
+        },
+        "rates": {
+          "accepted": 0.2,
+          "rejected": 0.0,
+          "uncertain": 0.6,
+          "refusal": 0.2
+        },
+        "byQuestion": {
+          "severity": {
+            "total": 1,
+            "counts": {
+              "accepted": 0,
+              "rejected": 0,
+              "uncertain": 1,
+              "refusal": 0
+            },
+            "rates": {
+              "accepted": 0.0,
+              "rejected": 0.0,
+              "uncertain": 1.0,
+              "refusal": 0.0
+            }
+          },
+          "team": {
+            "total": 2,
+            "counts": {
+              "accepted": 0,
+              "rejected": 0,
+              "uncertain": 1,
+              "refusal": 1
+            },
+            "rates": {
+              "accepted": 0.0,
+              "rejected": 0.0,
+              "uncertain": 0.5,
+              "refusal": 0.5
+            }
+          },
+          "urgent": {
+            "total": 2,
+            "counts": {
+              "accepted": 1,
+              "rejected": 0,
+              "uncertain": 1,
+              "refusal": 0
+            },
+            "rates": {
+              "accepted": 0.5,
+              "rejected": 0.0,
+              "uncertain": 0.5,
+              "refusal": 0.0
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "invalid_thresholds_error",
+      "thresholds": {
+        "accept": 0.3,
+        "reject": 0.7
+      },
+      "traces": [
+        {
+          "traceVersion": "0.1",
+          "timestamp": "2026-12-22T14:30:00.000Z",
+          "inputHash": "59e5513d08d8260ce8171a3e8227eb195aa066c6a2262f3b18af1e5e66e47637",
+          "model": "jev-latest",
+          "calibrated": true,
+          "escalated": false,
+          "stateStats": {
+            "charCount": 42,
+            "maxChars": 24000,
+            "includedChunks": [
+              "c1"
+            ],
+            "truncatedChunks": [],
+            "droppedChunks": []
+          },
+          "providerStats": [
+            {
+              "name": "inline",
+              "stage": 1,
+              "status": "ok",
+              "chunkCount": 1,
+              "latencyMs": 1
+            }
+          ],
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.91
+            },
+            "team": {
+              "type": "choice",
+              "choice": "billing",
+              "probabilities": {
+                "billing": 0.72,
+                "infra": 0.28
+              },
+              "confidence": 0.72
+            }
+          },
+          "latencyMs": 80,
+          "stage1LatencyMs": 80,
+          "stage2LatencyMs": null
+        },
+        {
+          "traceVersion": "0.1",
+          "timestamp": "2026-12-22T14:31:00.000Z",
+          "inputHash": "dcaece2037bfe74c4cc8e04df7d94e28b1a162d5f27499753e6b5fa770167b0f",
+          "model": "gpt-4o-mini",
+          "calibrated": false,
+          "escalated": false,
+          "stateStats": {
+            "charCount": 30,
+            "maxChars": 24000,
+            "includedChunks": [
+              "doc"
+            ],
+            "truncatedChunks": [],
+            "droppedChunks": []
+          },
+          "providerStats": [
+            {
+              "name": "inline",
+              "stage": 1,
+              "status": "ok",
+              "chunkCount": 1,
+              "latencyMs": 2
+            }
+          ],
+          "answers": {
+            "urgent": {
+              "type": "noul",
+              "noul": 0.12
+            },
+            "team": {
+              "type": "refusal",
+              "reason": "insufficient data"
+            },
+            "severity": {
+              "type": "score",
+              "score": 1.8,
+              "probabilities": {
+                "0": 0.05,
+                "1": 0.1,
+                "2": 0.85
+              },
+              "confidence": 0.85
+            }
+          },
+          "latencyMs": 420,
+          "stage1LatencyMs": 420,
+          "stage2LatencyMs": null
+        }
+      ],
+      "expectedError": "invalid_thresholds"
+    }
+  ]
+}
