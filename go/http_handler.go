@@ -112,12 +112,22 @@ func classifyHandlerError(err error) (int, string, string) {
 	}
 
 	var structured *Error
-	if errors.As(err, &structured) {
-		if strings.HasPrefix(structured.Code, "invalid_") {
-			return http.StatusUnprocessableEntity, "validation_error", structured.Err.Error()
-		}
-		if structured.Code == "required_provider_failed" {
+	if errors.As(err, &structured) && structured != nil {
+		switch structured.Code {
+		case "missing_api_key", "missing_account_id", "missing_model", "missing_base_url", "invalid_base_url":
+			return http.StatusBadGateway, "upstream_error", "upstream adapter configuration error"
+		case "required_provider_failed":
 			return http.StatusBadGateway, "upstream_error", "required context provider failed"
+		}
+		if strings.HasPrefix(structured.Code, "invalid_") {
+			msg := structured.Code
+			if structured.Err != nil && strings.TrimSpace(structured.Err.Error()) != "" {
+				msg = structured.Err.Error()
+			}
+			if msg == "" {
+				msg = http.StatusText(http.StatusUnprocessableEntity)
+			}
+			return http.StatusUnprocessableEntity, "validation_error", msg
 		}
 	}
 

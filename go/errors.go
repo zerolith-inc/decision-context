@@ -13,10 +13,19 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Err == nil {
+		return e.Code
+	}
 	return e.Code + ": " + e.Err.Error()
 }
 
 func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
 	return e.Err
 }
 

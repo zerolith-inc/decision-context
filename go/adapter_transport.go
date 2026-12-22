@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -45,10 +43,9 @@ func (c AdapterConfig) postAttempt(ctx context.Context, endpoint string, body []
 
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		var netErr net.Error
 		return httpResponse{}, retryAttemptResult{
 			err:       err,
-			retryable: errors.As(err, &netErr) || errors.Is(err, io.EOF),
+			retryable: isTransientTransportError(err),
 		}
 	}
 	defer resp.Body.Close()

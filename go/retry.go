@@ -3,10 +3,7 @@ package decisioncontext
 import (
 	"context"
 	"errors"
-	"math"
-	"net/http"
-	"strconv"
-	"strings"
+	"math/rand/v2"
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
@@ -65,43 +62,45 @@ func (c RetryConfig) maxRetryAfter() time.Duration {
 	return defaultMaxRetryAfter
 }
 
-func retryableStatus(status int) bool {
-	return status == http.StatusRequestTimeout ||
-		status == http.StatusTooManyRequests ||
-		(status >= 500 && status <= 599)
+// boundedBackOff wraps backoff.ExponentialBackOff to cap InitialInterval at
+// BackoffMax, apply downward-only bounded jitter [d*(1-jitter), d], and ignore
+// Reset calls so Retry-After responses do not reset the exponential counter.
+type boundedBackOff struct {
+	exp       *backoff.ExponentialBackOff
+	jitter    float64
+	randFloat func() float64
 }
 
-func parseRetryAfter(h http.Header, maxWait time.Duration) (time.Duration, bool) {
-	if h == nil {
-		return 0, false
+func newRetryBackOff(cfg RetryConfig) *boundedBackOff {
+	maxWait := cfg.backoffMax()
+	exp := backoff.NewExponentialBackOff()
+	exp.InitialInterval = min(cfg.backoffInitial(), maxWait)
+	exp.MaxInterval = maxWait
+	exp.RandomizationFactor = 0
+	exp.Multiplier = 2
+	return &boundedBackOff{
+		exp:       exp,
+		jitter:    cfg.backoffJitter(),
+		randFloat: rand.Float64,
 	}
+}
 
-	if rawMs := strings.TrimSpace(h.Get("Retry-After-Ms")); rawMs != "" {
-		if ms, err := strconv.ParseFloat(rawMs, 64); err == nil && !math.IsNaN(ms) && !math.IsInf(ms, 0) && ms >= 0 {
-			d := time.Duration(ms * float64(time.Millisecond))
-			if d <= maxWait {
-				return d, true
-			}
-		}
+func (b *boundedBackOff) Reset() {}
+
+func (b *boundedBackOff) NextBackOff() time.Duration {
+	d := b.exp.NextBackOff()
+	if d == backoff.Stop {
+		return d
 	}
-
-	if raw := strings.TrimSpace(h.Get("Retry-After")); raw != "" {
-		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) && seconds >= 0 {
-			d := time.Duration(seconds * float64(time.Second))
-			if d <= maxWait {
-				return d, true
-			}
-			return 0, false
-		}
-		if date, err := http.ParseTime(raw); err == nil {
-			d := time.Until(date)
-			if d >= 0 && d <= maxWait {
-				return d, true
-			}
-		}
+	if d > b.exp.MaxInterval {
+		d = b.exp.MaxInterval
 	}
-
-	return 0, false
+	if b.jitter == 0 {
+		return d
+	}
+	factor := 1 - b.jitter*b.randFloat()
+	next := time.Duration(float64(d) * factor)
+	return min(d, max(0, next))
 }
 
 type retryAttemptResult struct {
@@ -117,11 +116,7 @@ func executeWithRetry[T any](ctx context.Context, cfg RetryConfig, fn func() (T,
 		return zero, err
 	}
 
-	exp := backoff.NewExponentialBackOff()
-	exp.InitialInterval = cfg.backoffInitial()
-	exp.MaxInterval = cfg.backoffMax()
-	exp.RandomizationFactor = cfg.backoffJitter()
-	exp.Multiplier = 2
+	bo := newRetryBackOff(cfg)
 
 	var lastErr error
 	maxTries := uint(cfg.maxRetries() + 1)
@@ -146,7 +141,7 @@ func executeWithRetry[T any](ctx context.Context, cfg RetryConfig, fn func() (T,
 			}
 			return zero, attempt.err
 		},
-		backoff.WithBackOff(exp),
+		backoff.WithBackOff(bo),
 		backoff.WithMaxTries(maxTries),
 		backoff.WithMaxElapsedTime(0),
 	)

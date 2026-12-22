@@ -71,12 +71,17 @@ func normalizeAdapterConfig(cfg AdapterConfig, defaultBase, envKey string) (Adap
 	return cfg, root, hasCustomBase
 }
 
+func normalizeSystemOneBase(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return strings.TrimRight(strings.TrimSuffix(trimmed, defaultSystemOnePath), "/")
+}
+
 func isCustomBaseURL(configured, defaultBase string) bool {
-	trimmed := strings.TrimRight(strings.TrimSpace(configured), "/")
+	trimmed := normalizeSystemOneBase(configured)
 	if trimmed == "" {
 		return false
 	}
-	return trimmed != strings.TrimRight(defaultBase, "/")
+	return trimmed != normalizeSystemOneBase(defaultBase)
 }
 
 func newSystemOneAdapter(cfg AdapterConfig, defaultBase, defaultModel, envKey string) Adapter {
