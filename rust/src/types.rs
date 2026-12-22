@@ -322,7 +322,7 @@ pub struct Decision {
     pub answers: Map<RoutedAnswer>,
     pub metadata: Metadata,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StateBudget {
     pub max_chars: usize,
@@ -338,7 +338,27 @@ pub struct Request {
     pub questions: Questions,
     pub input: Value,
     pub model: Option<String>,
+    #[serde(deserialize_with = "nullable_chunks")]
     pub chunks: Vec<ContextChunk>,
     pub thresholds: Option<Override>,
-    pub state_budget: StateBudget,
+    #[serde(deserialize_with = "optional_budget")]
+    pub state_budget: Option<StateBudget>,
+}
+
+fn nullable_chunks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ContextChunk>, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+fn optional_budget<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<StateBudget>, D::Error> {
+    let mut fields = Option::<Map<Value>>::deserialize(d)?.unwrap_or_default();
+    fields
+        .remove("maxChars")
+        .map(|v| {
+            serde_json::from_value(v)
+                .map(|max_chars| StateBudget { max_chars })
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
 }

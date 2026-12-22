@@ -1,4 +1,5 @@
 use crate::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use std::{collections::BTreeSet, io::Read, path::PathBuf, sync::Arc};
 pub trait Provider: Send + Sync {
@@ -156,6 +157,7 @@ impl FilesProvider {
                 .and_then(|b| p.strip_prefix(b).ok())
                 .unwrap_or(&p)
                 .components()
+                .filter(|c| *c != std::path::Component::CurDir)
                 .collect::<PathBuf>()
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -248,20 +250,31 @@ impl HttpProvider {
 }
 provider!(HttpProvider);
 fn html_text(s: &str) -> String {
-    use html5gum::{DefaultEmitter, Token, Tokenizer};
-    let mut emitter = DefaultEmitter::default();
-    emitter.naively_switch_states(true);
+    use html5gum::{State, Token, Tokenizer};
+    let mut tokenizer = Tokenizer::new(s);
     let mut out = String::new();
     let mut hidden = None;
-    for token in Tokenizer::new_with_emitter(s, emitter).flatten() {
+    while let Some(Ok(token)) = tokenizer.next() {
         let name = match token {
             Token::EndTag(tag) if hidden.as_ref() == Some(&tag.name) => {
                 hidden = None;
                 continue;
             }
             _ if hidden.is_some() => continue,
-            Token::StartTag(tag) if matches!(&tag.name[..], b"script" | b"style" | b"noscript") => {
-                hidden = Some(tag.name);
+            Token::StartTag(tag)
+                if matches!(
+                    &tag.name[..],
+                    b"script" | b"style" | b"noscript" | b"iframe"
+                ) =>
+            {
+                if !tag.self_closing {
+                    tokenizer.set_state(if &tag.name[..] == b"script" {
+                        State::ScriptData
+                    } else {
+                        State::RawText
+                    });
+                    hidden = Some(tag.name);
+                }
                 continue;
             }
             Token::StartTag(tag) => tag.name,
@@ -323,22 +336,45 @@ pub struct GitHubProvider {
     pub owner: String,
     pub repo: String,
     pub target: GitHubTarget,
+    pub include_comments: bool,
+    pub include_files: bool,
     pub api_base_url: String,
     pub token: Option<String>,
 }
 impl GitHubProvider {
-    pub fn new(owner: impl Into<String>, repo: impl Into<String>, target: GitHubTarget) -> Self {
-        Self {
+    pub fn new(
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+        target: GitHubTarget,
+    ) -> Result<Self, Error> {
+        let owner = owner.into();
+        let repo = repo.into();
+        Self::validate_slug(&owner, &repo)?;
+        Ok(Self {
+            include_comments: false,
+            include_files: false,
             config: ProviderConfig {
                 timeout_ms: 8000,
                 ..ProviderConfig::new("github")
             },
-            owner: owner.into(),
-            repo: repo.into(),
+            owner,
+            repo,
             target,
             api_base_url: "https://api.github.com".into(),
             token: std::env::var("GITHUB_TOKEN").ok(),
+        })
+    }
+    fn validate_slug(owner: &str, repo: &str) -> Result<(), Error> {
+        for part in [owner, repo] {
+            if matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(Error::Invalid("invalid_github_url"));
+            }
         }
+        Ok(())
     }
     pub fn from_url(url: &str) -> Result<Self, Error> {
         let invalid = || Error::Invalid("invalid_github_url");
@@ -346,7 +382,18 @@ impl GitHubProvider {
         if u.host_str() != Some("github.com") {
             return Err(invalid());
         }
-        let parts: Vec<_> = u.path().trim_matches('/').split('/').collect();
+        // URL parsing removes dot segments before we can validate them.
+        let raw_path = url
+            .split(['?', '#'])
+            .next()
+            .and_then(|s| s.split_once("://"))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(_, path)| path)
+            .ok_or_else(invalid)?;
+        if u.path().strip_prefix('/') != Some(raw_path) {
+            return Err(invalid());
+        }
+        let parts: Vec<_> = raw_path.trim_end_matches('/').split('/').collect();
         let [owner, repo, tail @ ..] = parts.as_slice() else {
             return Err(invalid());
         };
@@ -361,31 +408,14 @@ impl GitHubProvider {
             }
             _ => return Err(invalid()),
         };
-        Ok(Self::new(*owner, *repo, target))
+        Self::new(*owner, *repo, target)
     }
-    async fn load(&self) -> Result<Vec<ContextChunk>, Error> {
-        let slug = format!("{}/{}", self.owner, self.repo);
-        let (path, id) = match self.target {
-            GitHubTarget::Issue(n) => (format!("/issues/{n}"), format!("issue-{n}")),
-            GitHubTarget::Pull(n) => (format!("/pulls/{n}"), format!("pr-{n}")),
-            GitHubTarget::Repo => (String::new(), "repo".into()),
-            GitHubTarget::Readme => ("/readme".into(), "readme".into()),
-        };
+    async fn get(&self, url: &str) -> Result<reqwest::Response, Error> {
         let mut req = reqwest::Client::new()
-            .get(format!(
-                "{}/repos/{slug}{path}",
-                self.api_base_url.trim_end_matches('/')
-            ))
+            .get(url)
             .header("User-Agent", "decision-context/0.1")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header(
-                "Accept",
-                if matches!(self.target, GitHubTarget::Readme) {
-                    "application/vnd.github.raw+json"
-                } else {
-                    "application/vnd.github+json"
-                },
-            );
+            .header("Accept", "application/vnd.github+json");
         if let Some(t) = &self.token
             && !t.is_empty()
         {
@@ -395,9 +425,105 @@ impl GitHubProvider {
         if !r.status().is_success() {
             return Err(Error::Status(r.status().as_u16()));
         }
+        Ok(r)
+    }
+    async fn load(&self) -> Result<Vec<ContextChunk>, Error> {
+        Self::validate_slug(&self.owner, &self.repo)?;
+        let slug = format!("{}/{}", self.owner, self.repo);
+        let (path, id) = match self.target {
+            GitHubTarget::Issue(n) => (format!("/issues/{n}"), format!("issue-{n}")),
+            GitHubTarget::Pull(n) => (format!("/pulls/{n}"), format!("pr-{n}")),
+            GitHubTarget::Repo => (String::new(), "repo".into()),
+            GitHubTarget::Readme => ("/readme".into(), "readme".into()),
+        };
+        let url = format!(
+            "{}/repos/{slug}{path}",
+            self.api_base_url.trim_end_matches('/')
+        );
+        let response = self.get(&url).await?;
+        let content = match self.target {
+            GitHubTarget::Readme => {
+                let raw = response.text().await?;
+                match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) if v["encoding"] == "base64" => {
+                        let mut encoded = v["content"].as_str().ok_or(Error::Protocol)?.to_owned();
+                        encoded.retain(|c| !c.is_ascii_whitespace());
+                        decode(STANDARD.decode(encoded).map_err(|_| Error::Protocol)?)
+                    }
+                    _ => raw,
+                }
+            }
+            GitHubTarget::Repo => {
+                let repo = response.json::<Value>().await?;
+                let mut text = format!(
+                    "# {}\n\n{}",
+                    repo["full_name"].as_str().unwrap_or(&slug),
+                    repo["description"].as_str().unwrap_or_default()
+                );
+                let mut fields = vec![];
+                if let Some(language) = repo["language"].as_str() {
+                    fields.push(format!("Language: {language}"));
+                }
+                if let Some(stars) = repo["stargazers_count"].as_u64() {
+                    fields.push(format!("Stars: {stars}"));
+                }
+                if let Some(branch) = repo["default_branch"].as_str() {
+                    fields.push(format!("Default branch: {branch}"));
+                }
+                if !fields.is_empty() {
+                    text.push_str("\n\n");
+                    text.push_str(&fields.join("\n"));
+                }
+                text
+            }
+            GitHubTarget::Issue(_) | GitHubTarget::Pull(_) => {
+                let item = response.json::<Value>().await?;
+                let mut text = format!(
+                    "# {}\n\n{}",
+                    item["title"].as_str().unwrap_or_default(),
+                    item["body"].as_str().unwrap_or_default()
+                );
+                let section = match self.target {
+                    GitHubTarget::Issue(_) if self.include_comments => {
+                        Some(("comments", "Comments"))
+                    }
+                    GitHubTarget::Pull(_) if self.include_files => Some(("files", "Files")),
+                    _ => None,
+                };
+                if let Some((suffix, title)) = section {
+                    let entries = self
+                        .get(&format!("{url}/{suffix}"))
+                        .await?
+                        .json::<Vec<Value>>()
+                        .await?;
+                    if !entries.is_empty() {
+                        text.push_str(&format!("\n\n## {title}\n"));
+                        for entry in entries {
+                            let line = match self.target {
+                                GitHubTarget::Issue(_) => format!(
+                                    "{}: {}",
+                                    entry["user"]["login"].as_str().unwrap_or_default(),
+                                    entry["body"].as_str().unwrap_or_default()
+                                ),
+                                _ => format!(
+                                    "{} ({}, +{}/-{})",
+                                    entry["filename"].as_str().unwrap_or_default(),
+                                    entry["status"].as_str().unwrap_or_default(),
+                                    entry["additions"].as_u64().unwrap_or_default(),
+                                    entry["deletions"].as_u64().unwrap_or_default()
+                                ),
+                            };
+                            text.push_str("\n- ");
+                            text.push_str(&line);
+                        }
+                    }
+                }
+                text
+            }
+        };
         Ok(vec![ContextChunk::new(
             format!("github:{slug}#{id}"),
-            r.text().await?,
+            content,
         )])
     }
 }

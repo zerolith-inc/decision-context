@@ -195,6 +195,24 @@ async fn handler() {
     use tower::ServiceExt;
     let path = "/v1/decisions";
     for (code, method, url, body) in [
+        (
+            200,
+            "POST",
+            path,
+            json!({"questions":request().questions,"chunks":null,"stateBudget":null}).to_string(),
+        ),
+        (
+            200,
+            "POST",
+            path,
+            json!({"questions":request().questions,"stateBudget":{}}).to_string(),
+        ),
+        (
+            422,
+            "POST",
+            path,
+            json!({"questions":request().questions,"stateBudget":{"maxChars":0}}).to_string(),
+        ),
         (200, "POST", path, json!(request()).to_string()),
         (400, "POST", path, "{".into()),
         (404, "POST", "/", "".into()),
@@ -276,6 +294,9 @@ async fn validation() {
 async fn compat_fences_and_missing_answers() {
     for (content, ok) in [
         ("```json\n{\"answers\":{\"q\":{\"noul\":0.95}}}\n```", true),
+        ("```JSON\n{\"answers\":{\"q\":{\"noul\":0.95}}}\n```", true),
+        ("```Json\n{\"answers\":{\"q\":{\"noul\":0.95}}}\n```", true),
+        ("```\n{\"answers\":{\"q\":{\"noul\":0.95}}}\n```", true),
         ("{}", false),
     ] {
         let url = serve(Router::new().fallback(move || async move {
@@ -406,6 +427,26 @@ async fn custom_answer_validation() {
     for (question, answer) in [
         (
             Question::choice([("a".into(), None), ("b".into(), None)].into()),
+            json!({"type":"choice","choice":"a","confidence":1.1,"probabilities":{"a":1}}),
+        ),
+        (
+            Question::choice([("a".into(), None), ("b".into(), None)].into()),
+            json!({"type":"choice","choice":"a","confidence":1,"probabilities":{"a":-0.1}}),
+        ),
+        (
+            Question::score(vec!["a".into(), "b".into()]),
+            json!({"type":"score","score":2,"confidence":1,"probabilities":{"0":1}}),
+        ),
+        (
+            Question::score(vec!["a".into(), "b".into()]),
+            json!({"type":"score","score":1,"confidence":1,"probabilities":{"a":1}}),
+        ),
+        (
+            Question::score(vec!["a".into(), "b".into()]),
+            json!({"type":"score","score":1,"confidence":1,"probabilities":{"0":1.1}}),
+        ),
+        (
+            Question::choice([("a".into(), None), ("b".into(), None)].into()),
             json!({"type":"choice","choice":"x","confidence":1,"probabilities":{"a":1}}),
         ),
         (
@@ -449,4 +490,134 @@ async fn resolve_question_before_validating_thresholds() {
         json!(result.answers["q"].thresholds),
         json!({"accept":0.9,"reject":0.85})
     );
+}
+
+#[tokio::test]
+async fn github_targets() {
+    let url = serve(Router::new().fallback(|uri: Uri, headers: axum::http::HeaderMap| async move {
+        assert_eq!(headers["accept"], "application/vnd.github+json");
+        Json(match uri.path() {
+            "/repos/a/b/readme" => json!({"encoding":"base64","content":"SGVs \nbG8="}),
+            "/repos/a/b/issues/1" | "/repos/a/b/pulls/1" => json!({"title":"Bug","body":"Down"}),
+            "/repos/a/b/issues/1/comments" => json!([{"user":{"login":"bob"},"body":"Fixed"}]),
+            "/repos/a/b/pulls/1/files" => json!([{"filename":"x","status":"modified","additions":2,"deletions":1}]),
+            "/repos/a/b" => json!({"full_name":"a/b","description":"Demo","language":"Rust","stargazers_count":0,"default_branch":"main"}),
+            _ => panic!("unexpected path"),
+        })
+    })).await;
+    for (suffix, expected) in [
+        ("/readme", "Hello"),
+        ("/issues/1", "# Bug\n\nDown"),
+        ("/pull/1", "# Bug\n\nDown"),
+        (
+            "",
+            "# a/b\n\nDemo\n\nLanguage: Rust\nStars: 0\nDefault branch: main",
+        ),
+    ] {
+        let mut gh = GitHubProvider::from_url(&format!("https://github.com/a/b{suffix}")).unwrap();
+        gh.api_base_url = url.clone();
+        gh.token = None;
+        assert_eq!(gh.fetch(Value::Null).await.unwrap()[0].content, expected);
+        let extra = match suffix {
+            "/issues/1" => "## Comments\n\n- bob: Fixed",
+            "/pull/1" => "## Files\n\n- x (modified, +2/-1)",
+            _ => continue,
+        };
+        gh.include_comments = true;
+        gh.include_files = true;
+        assert_eq!(
+            gh.fetch(Value::Null).await.unwrap()[0].content,
+            format!("{expected}\n\n{extra}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn github_rejects_invalid_segments() {
+    for segment in ["", ".", "..", "a/../../orgs", "a b", "a?", "%2e", "日本"] {
+        assert!(GitHubProvider::new(segment, "b", GitHubTarget::Repo).is_err());
+        assert!(GitHubProvider::new("a", segment, GitHubTarget::Repo).is_err());
+    }
+    for url in [
+        "https://github.com/a/%2F",
+        "https://github.com/../a/b",
+        "https://github.com//a/b",
+    ] {
+        assert!(GitHubProvider::from_url(url).is_err());
+    }
+    let mut gh = GitHubProvider::from_url("https://github.com/a/b").unwrap();
+    gh.api_base_url = serve(Router::new().fallback(|| async { "unexpected" })).await;
+    gh.token = None;
+    gh.owner = "..".into();
+    assert!(matches!(
+        gh.fetch(Value::Null).await,
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn html_hidden_and_embedded_tags() {
+    for html in [
+        r#"<script src="/app.js" /><style /><noscript />"#,
+        "<iframe>fallback <b>markup</b></iframe><svg><title><b>icon</b></title></svg>",
+    ] {
+        let url = serve(Router::new().fallback(move || async move {
+            axum::response::Html(format!("{html}<p>Database primary is down</p>"))
+        }))
+        .await;
+        let chunks = HttpProvider::new(url).fetch(Value::Null).await.unwrap();
+        assert!(chunks[0].content.ends_with("Database primary is down"));
+        assert!(!chunks[0].content.contains('<'));
+    }
+}
+
+#[tokio::test]
+async fn relative_file_aliases() {
+    let files = FilesProvider::new(vec!["./README.md".into(), "README.md".into()]);
+    let chunks = files.fetch(Value::Null).await.unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].id, "file:README.md");
+    assert_eq!(chunks[0].metadata["path"], "README.md");
+}
+
+#[tokio::test]
+async fn github_readme_fallback() {
+    let mut gh = GitHubProvider::new("a-b", "b.c_d", GitHubTarget::Readme).unwrap();
+    gh.token = None;
+    gh.api_base_url = serve(Router::new().fallback(|| async { "# Plain" })).await;
+    assert_eq!(gh.fetch(Value::Null).await.unwrap()[0].content, "# Plain");
+    gh.api_base_url = serve(
+        Router::new().fallback(|| async { Json(json!({"encoding":"base64","content":"!"})) }),
+    )
+    .await;
+    assert!(matches!(gh.fetch(Value::Null).await, Err(Error::Protocol)));
+}
+
+#[tokio::test]
+async fn engine_budget_defaults_and_override() {
+    let mut e = engine();
+    assert_eq!(e.state_budget.max_chars, 24000);
+    e.state_budget.max_chars = 512;
+    assert_eq!(
+        e.decide(request())
+            .await
+            .unwrap()
+            .metadata
+            .state_stats
+            .max_chars,
+        512
+    );
+    for (budget, expected) in [
+        (Value::Null, 512),
+        (json!({}), 512),
+        (json!({"maxChars":123}), 123),
+    ] {
+        let r =
+            from_value(json!({"questions":request().questions,"stateBudget":budget,"chunks":null}))
+                .unwrap();
+        assert_eq!(
+            e.decide(r).await.unwrap().metadata.state_stats.max_chars,
+            expected
+        );
+    }
 }

@@ -28,6 +28,7 @@ impl Default for EscalationConfig {
 pub struct DecisionEngine {
     pub adapter: Arc<dyn ModelAdapter>,
     pub providers: Vec<Arc<dyn Provider>>,
+    pub state_budget: StateBudget,
     pub thresholds: Thresholds,
     pub escalation: EscalationConfig,
     pub trace_sink: Option<Arc<dyn Fn(DecisionTrace) + Send + Sync>>,
@@ -121,6 +122,7 @@ impl DecisionEngine {
         Self {
             adapter,
             providers: vec![],
+            state_budget: StateBudget::default(),
             thresholds: Default::default(),
             escalation: Default::default(),
             trace_sink: None,
@@ -130,7 +132,8 @@ impl DecisionEngine {
     pub async fn decide(&self, r: Request) -> Result<Decision, Error> {
         let start = Instant::now();
         validate_questions(&r.questions)?;
-        if r.state_budget.max_chars == 0 {
+        let budget = r.state_budget.unwrap_or(self.state_budget);
+        if budget.max_chars == 0 {
             return Err(Error::Invalid("invalid_budget"));
         }
         if r.chunks.iter().any(|c| c.id.trim().is_empty()) {
@@ -176,7 +179,7 @@ impl DecisionEngine {
                 &mut sources,
             )
             .await?;
-            let (state, stats) = pack(&sources, r.state_budget.max_chars)?;
+            let (state, stats) = pack(&sources, budget.max_chars)?;
             meta.state_stats = stats;
             let output = self
                 .adapter

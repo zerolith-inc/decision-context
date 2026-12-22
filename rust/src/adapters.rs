@@ -44,9 +44,9 @@ where
                         attempt += 1;
                     }
                     result => {
-                        let mut output = result?;
+                        let output = result?;
                         for (name, q) in &input.questions {
-                            let answer = output.answers.get_mut(name).ok_or(Error::Protocol)?;
+                            let answer = output.answers.get(name).ok_or(Error::Protocol)?;
                             validate_answer(answer, q)?;
                         }
                         return Ok(output);
@@ -404,12 +404,19 @@ impl Gateway {
                 });
             }
             let text = msg["content"].as_str().ok_or(Error::Protocol)?.trim();
-            let text = text
-                .strip_prefix("```json")
-                .or_else(|| text.strip_prefix("```"))
-                .unwrap_or(text)
-                .trim_end_matches("```")
-                .trim();
+            let text =
+                if let Some(inner) = text.strip_prefix("```").and_then(|s| s.strip_suffix("```")) {
+                    if inner
+                        .get(..4)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+                    {
+                        &inner[4..]
+                    } else {
+                        inner
+                    }
+                } else {
+                    text
+                };
             v = serde_json::from_str(text).map_err(|_| Error::Protocol)?;
         }
         let data = v.get("answers").unwrap_or(&v);
@@ -458,28 +465,51 @@ fn normalize(v: &Value, q: &Question) -> Result<RawAnswer, Error> {
         .iter()
         .map(|(k, p)| Ok((k.clone(), p.as_f64().ok_or(Error::Protocol)?)))
         .collect::<Result<_, Error>>()?;
-    let confidence = v["confidence"]
-        .as_f64()
-        .unwrap_or_else(|| probabilities.values().copied().fold(0., f64::max))
-        .clamp(0., 1.);
-    let mut answer = if matches!(q.kind, Kind::Choice { .. }) {
+    let confidence = if v["confidence"].is_null() {
+        probabilities.values().copied().fold(0., f64::max)
+    } else {
+        v["confidence"].as_f64().ok_or(Error::Protocol)?
+    };
+    let answer = if matches!(q.kind, Kind::Choice { .. }) {
         RawAnswer::Choice {
             choice: v["choice"].as_str().ok_or(Error::Protocol)?.into(),
             probabilities,
             confidence,
         }
     } else {
+        let Kind::Score { criteria } = &q.kind else {
+            return Err(Error::Protocol);
+        };
+        // Numeric labels can overlap indexes. Interpret the entire map in one namespace.
+        let probabilities = if probabilities.keys().all(|k| score_index(k, criteria.len())) {
+            probabilities
+        } else {
+            probabilities
+                .into_iter()
+                .map(|(label, p)| {
+                    let index = criteria
+                        .iter()
+                        .position(|v| v == &label)
+                        .ok_or(Error::Protocol)?;
+                    Ok((index.to_string(), p))
+                })
+                .collect::<Result<_, Error>>()?
+        };
         RawAnswer::Score {
             score: v["score"].as_f64().ok_or(Error::Protocol)?,
             probabilities,
             confidence,
         }
     };
-    validate_answer(&mut answer, q)?;
+    validate_answer(&answer, q)?;
     Ok(answer)
 }
 
-fn validate_answer(answer: &mut RawAnswer, q: &Question) -> Result<(), Error> {
+fn score_index(key: &str, levels: usize) -> bool {
+    matches!(key.as_bytes(), [b'0'..=b'9']) && usize::from(key.as_bytes()[0] - b'0') < levels
+}
+
+fn validate_answer(answer: &RawAnswer, q: &Question) -> Result<(), Error> {
     match (answer, &q.kind) {
         (RawAnswer::Refusal { .. }, _) => Ok(()),
         (RawAnswer::Noul { noul }, Kind::Noul { .. }) if (0.0..=1.0).contains(noul) => Ok(()),
@@ -492,10 +522,10 @@ fn validate_answer(answer: &mut RawAnswer, q: &Question) -> Result<(), Error> {
             Kind::Choice { criteria },
         ) if criteria.contains_key(choice)
             && !probabilities.is_empty()
-            && confidence.is_finite()
+            && (0.0..=1.0).contains(confidence)
             && probabilities
                 .iter()
-                .all(|(k, p)| criteria.contains_key(k) && p.is_finite()) =>
+                .all(|(k, p)| criteria.contains_key(k) && (0.0..=1.0).contains(p)) =>
         {
             Ok(())
         }
@@ -506,27 +536,13 @@ fn validate_answer(answer: &mut RawAnswer, q: &Question) -> Result<(), Error> {
                 confidence,
             },
             Kind::Score { criteria },
-        ) if score.is_finite()
-            && confidence.is_finite()
+        ) if (0.0..=(criteria.len() - 1) as f64).contains(score)
+            && (0.0..=1.0).contains(confidence)
             && !probabilities.is_empty()
-            && probabilities.values().all(|p| p.is_finite()) =>
+            && probabilities
+                .iter()
+                .all(|(k, p)| score_index(k, criteria.len()) && (0.0..=1.0).contains(p)) =>
         {
-            // Numeric labels can overlap indexes. Interpret the entire map in one namespace.
-            if !probabilities.keys().all(|k| {
-                matches!(k.as_bytes(), [b'0'..=b'9'])
-                    && usize::from(k.as_bytes()[0] - b'0') < criteria.len()
-            }) {
-                *probabilities = std::mem::take(probabilities)
-                    .into_iter()
-                    .map(|(label, p)| {
-                        let index = criteria
-                            .iter()
-                            .position(|v| v == &label)
-                            .ok_or(Error::Protocol)?;
-                        Ok((index.to_string(), p))
-                    })
-                    .collect::<Result<_, Error>>()?;
-            }
             Ok(())
         }
         _ => Err(Error::Protocol),
@@ -586,6 +602,8 @@ mod tests {
     fn undeclared_choices() {
         let q = Question::choice([("a".into(), None), ("b".into(), None)].into());
         for answer in [
+            json!({"choice":"a","scores":{"a":1},"confidence":1.01}),
+            json!({"choice":"a","scores":{"a":-0.01}}),
             json!({"choice":"x","scores":{"a":1}}),
             json!({"choice":"a","scores":{"x":1}}),
         ] {
