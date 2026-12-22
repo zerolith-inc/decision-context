@@ -43,12 +43,27 @@ func (e Engine) Handler(opts ...HandlerOption) http.Handler {
 			fail(400, "invalid_json", "invalid JSON")
 			return
 		}
-		var req Request
+		var req struct {
+			Request
+			Chunks []struct {
+				ID       *string           `json:"id"`
+				Content  *string           `json:"content"`
+				Metadata map[string]string `json:"metadata"`
+				Priority *int32            `json:"priority"`
+			} `json:"chunks"`
+		}
 		if json.Unmarshal(b, &req) != nil {
 			fail(422, "invalid_request", "invalid request fields")
 			return
 		}
-		out, err := e.Decide(r.Context(), req)
+		for _, chunk := range req.Chunks {
+			if chunk.ID == nil || chunk.Content == nil {
+				fail(422, "validation_error", "chunk id and content must be strings")
+				return
+			}
+			req.Request.Chunks = append(req.Request.Chunks, ContextChunk{ID: *chunk.ID, Content: *chunk.Content, Metadata: chunk.Metadata, Priority: chunk.Priority})
+		}
+		out, err := e.Decide(r.Context(), req.Request)
 		if err != nil {
 			status, code := 502, "upstream_error"
 			var detail *Error

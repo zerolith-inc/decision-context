@@ -77,8 +77,10 @@ func (c AdapterConfig) attempt(ctx context.Context, url string, b []byte) ([]byt
 	defer resp.Body.Close()
 	s := resp.StatusCode
 	if s < 200 || s >= 300 {
-		return nil, resp.Header, s == 408 || s == 429 || s >= 500 && s <= 599, fmt.Errorf("model HTTP %d", s)
+		return nil, resp.Header, retryableStatus(s), fmt.Errorf("model HTTP %d", s)
 	}
 	data, err := io.ReadAll(resp.Body)
 	return data, resp.Header, err != nil, err
 }
+
+func retryableStatus(s int) bool { return s == 408 || s == 429 || s >= 500 && s <= 599 }

@@ -60,13 +60,7 @@ func (e Engine) Decide(ctx context.Context, req Request) (Response, error) {
 	if e.Thresholds != nil {
 		thresholds = *e.Thresholds
 	}
-	if err := thresholds.validate(); err != nil {
-		return r, err
-	}
 	thresholds = thresholds.override(req.Thresholds)
-	if err := thresholds.validate(); err != nil {
-		return r, err
-	}
 	resolved := map[string]Thresholds{}
 	for name, q := range req.Questions {
 		if _, ok := q.criteria(); !ok || name == "" {

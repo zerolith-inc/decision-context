@@ -179,19 +179,32 @@ func parseAnswer(b json.RawMessage, q Question) (RawAnswer, error) {
 		return a, errors.New("missing probabilities")
 	}
 	criteria, _ := q.criteria()
-	a.Probabilities = map[string]float64{}
-	for k, v := range probs {
-		if levels, ok := criteria.([]string); ok {
-			i, err := strconv.Atoi(k)
-			if err != nil || i < 0 || i >= len(levels) {
-				i = slices.Index(levels, k)
+	switch options := criteria.(type) {
+	case []string:
+		// Numeric labels can overlap indexes. Choose one interpretation for the entire response.
+		if !allScoreIndexes(probs, len(options)) {
+			indexed := make(map[string]float64, len(probs))
+			for label, v := range probs {
+				i := slices.Index(options, label)
 				if i < 0 {
 					return a, errors.New("invalid score label")
 				}
+				indexed[strconv.Itoa(i)] = v
 			}
-			k = strconv.Itoa(i)
+			probs = indexed
 		}
-		a.Probabilities[k] = v
+	case map[string]*string:
+		if _, ok := options[w.Choice]; !ok {
+			return a, errors.New("invalid choice")
+		}
+		for key := range probs {
+			if _, ok := options[key]; !ok {
+				return a, errors.New("invalid choice probability key")
+			}
+		}
+	}
+	a.Probabilities = probs
+	for _, v := range probs {
 		a.Confidence = max(a.Confidence, v)
 	}
 	if w.Confidence != nil {
@@ -204,10 +217,17 @@ func parseAnswer(b json.RawMessage, q Question) (RawAnswer, error) {
 		}
 		a.Score = *w.Score
 	} else {
-		if _, ok := criteria.(map[string]*string)[w.Choice]; !ok {
-			return a, errors.New("invalid choice")
-		}
 		a.Choice = w.Choice
 	}
 	return a, nil
+}
+
+func allScoreIndexes(probs map[string]float64, count int) bool {
+	for key := range probs {
+		i, err := strconv.Atoi(key)
+		if err != nil || i < 0 || i >= count || strconv.Itoa(i) != key {
+			return false
+		}
+	}
+	return true
 }

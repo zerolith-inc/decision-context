@@ -108,14 +108,46 @@ func HTTPProvider(c HTTPConfig) Provider {
 	})
 }
 
-var hidden = regexp.MustCompile(`(?is)<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|<noscript\b[^>]*>.*?</noscript\s*>`)
-var block = regexp.MustCompile(`(?i)</?(?:p|div|br|hr|h[1-6]|li|ol|ul|tr|td|table|section|article|header|footer|main|pre|blockquote|nav|aside|form)\b[^>]*>`)
-var tag = regexp.MustCompile(`</?[a-zA-Z!][^>]*>`)
+// Match a complete tag before interpreting its name. Quoted attributes may
+// contain both angle brackets and text that looks like another tag.
+var tag = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)|<[a-zA-Z/!?](?:[^"'>]|"[^"]*"|'[^']*')*>`)
+var hiddenEnd = map[string]*regexp.Regexp{
+	"script":   regexp.MustCompile(`(?i)</script\s*>`),
+	"style":    regexp.MustCompile(`(?i)</style\s*>`),
+	"noscript": regexp.MustCompile(`(?i)</noscript\s*>`),
+}
 
 func htmlText(s string) string {
-	s = hidden.ReplaceAllString(s, "")
 	s = strings.NewReplacer("\n", " ", "\r", " ").Replace(s)
-	s = html.UnescapeString(tag.ReplaceAllString(block.ReplaceAllString(s, "\n"), ""))
+	var visible strings.Builder
+	for {
+		loc := tag.FindStringIndex(s)
+		if loc == nil {
+			visible.WriteString(s)
+			break
+		}
+		visible.WriteString(s[:loc[0]])
+		token := s[loc[0]:loc[1]]
+		s = s[loc[1]:]
+		if strings.HasPrefix(token, "<!--") {
+			continue
+		}
+		name := strings.TrimPrefix(token[1:], "/")
+		name = strings.ToLower(name[:strings.IndexAny(name, " />\t\f")])
+		if end := hiddenEnd[name]; end != nil && token[1] != '/' {
+			closeTag := end.FindStringIndex(s)
+			if closeTag == nil {
+				break
+			}
+			s = s[closeTag[1]:]
+			continue
+		}
+		switch name {
+		case "p", "div", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "ul", "tr", "td", "th", "table", "section", "article", "header", "footer", "main", "pre", "blockquote", "nav", "aside", "form":
+			visible.WriteByte('\n')
+		}
+	}
+	s = html.UnescapeString(visible.String())
 	var lines []string
 	for line := range strings.SplitSeq(s, "\n") {
 		if text := strings.Join(strings.Fields(line), " "); text != "" {

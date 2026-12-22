@@ -3,8 +3,10 @@ package decisioncontext
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 type AdapterInput struct {
@@ -27,6 +29,8 @@ type Adapter interface {
 }
 type AdapterFunc func(context.Context, AdapterInput) (AdapterOutput, error)
 
+// DefineAdapter retries errors implementing StatusCode() int (408, 429, 5xx)
+// or Retryable() bool up to twice, respecting caller cancellation.
 func DefineAdapter(f AdapterFunc) Adapter { return f }
 func (f AdapterFunc) Decide(ctx context.Context, in AdapterInput) (AdapterOutput, error) {
 	if err := ctx.Err(); err != nil {
@@ -42,12 +46,38 @@ func (f AdapterFunc) Decide(ctx context.Context, in AdapterInput) (AdapterOutput
 		}
 		qs[name] = wire(q)
 	}
-	out, err := f(ctx, AdapterInput{sanitize(in.State), qs, in.Model})
-	if err == nil {
-		err = verify(in.Questions, out)
+	input := AdapterInput{sanitize(in.State), qs, in.Model}
+	for attempt := 0; ; attempt++ {
+		out, err := f(ctx, input)
+		if ctx.Err() != nil {
+			return AdapterOutput{}, ctx.Err()
+		}
+		if err == nil {
+			return out, verify(in.Questions, out)
+		}
+		if attempt >= 2 || !retryableAdapterError(err) {
+			return out, err
+		}
+		select {
+		case <-ctx.Done():
+			return AdapterOutput{}, ctx.Err()
+		case <-time.After(retryDelay(nil, attempt)):
+		}
 	}
-	return out, err
 }
+
+func retryableAdapterError(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var status interface{ StatusCode() int }
+	if errors.As(err, &status) {
+		return retryableStatus(status.StatusCode())
+	}
+	var retry interface{ Retryable() bool }
+	return errors.As(err, &retry) && retry.Retryable()
+}
+
 func verify(qs Questions, out AdapterOutput) error {
 	for k, q := range qs {
 		a, ok := out.Answers[k]
