@@ -49,7 +49,9 @@ const engine = createDecisions({
     inlineProvider({ policy: "Page only for active outages." }),
   ],
   escalateProviders: [githubProvider("https://github.com/zerolith-inc/decision-context#readme")],
-  onTrace: (trace) => traces.push(trace),
+  onTrace: (trace) => {
+    traces.push(trace);
+  },
 });
 
 const result = await engine.decide({
