@@ -44,6 +44,7 @@ const ticketProvider = defineProvider<{ ticketId: string }>({
   required: true,
   async fetch({ ticketId }, { signal }) {
     const res = await fetch(`https://api.example.com/tickets/${ticketId}`, { signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return [{ id: `ticket:${ticketId}`, content: await res.text() }];
   },
 });
